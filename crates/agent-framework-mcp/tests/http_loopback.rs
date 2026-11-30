@@ -452,3 +452,51 @@ async fn a_header_provider_is_consulted_for_every_request() {
     );
     assert!(!heads[0].contains("bearer static"), "{}", heads[0]);
 }
+
+/// A server's *error* body only ever becomes part of an error message, so it
+/// is read under a small cap. Pre-fix, `Response::text()` buffered whatever
+/// the server sent and pasted all of it into the message.
+#[tokio::test]
+async fn an_oversized_error_body_is_not_buffered_into_the_error_message() {
+    // Comfortably over the 64 KiB error-body cap.
+    const PAYLOAD_LEN: usize = 256 * 1024;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener local addr");
+
+    let server = std::thread::spawn(move || {
+        let mut stream = accept_with_timeout(&listener);
+        let _ = read_http_request(&mut stream);
+        let payload = "A".repeat(PAYLOAD_LEN);
+        let response = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        // The client may stop reading once it is over the cap, so a broken
+        // pipe here is a pass, not a failure.
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    });
+
+    let url = format!("http://{addr}/mcp");
+    let transport = McpStreamableHttpTransport::new(url, Default::default(), None).unwrap();
+
+    let err = tokio::time::timeout(Duration::from_secs(10), transport.call("ping", json!({})))
+        .await
+        .expect("client call timed out")
+        .expect_err("a 500 is an error");
+    let text = err.to_string();
+    assert!(text.contains("500"), "the status is still reported: {text}");
+    assert!(
+        text.len() < PAYLOAD_LEN,
+        "the whole body was pasted into the error message ({} bytes)",
+        text.len()
+    );
+    assert!(
+        !text.contains(&"A".repeat(1024)),
+        "the error message still carries the server's payload"
+    );
+
+    let _ = server.join();
+}

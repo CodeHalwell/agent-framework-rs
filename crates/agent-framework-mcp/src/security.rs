@@ -17,10 +17,27 @@
 //!   replaces the derived labels.
 //! - **Result labels.** A server that labels its results
 //!   (`_meta.ifc = {"integrity": "trusted"|"untrusted", "confidentiality":
-//!   "public"|"private"}`) can only make the local label stricter: the two
+//!   "public"|"private"|"user_identity"}`, with a `principals` set when it
+//!   says `user_identity`) can only make the local label stricter: the two
 //!   are combined. With [`McpSecurityPolicy::trust_server_ifc`] a complete,
-//!   valid server label is authoritative for that result instead. Missing,
-//!   partial or malformed metadata leaves the local label alone.
+//!   valid server label is authoritative for that result instead.
+//!
+//!   **A server that sent no label and one whose label is unusable are not
+//!   the same case.** No `_meta.ifc` leaves the local label alone. A label
+//!   that *was* supplied but is malformed, carries an unknown value, or
+//!   says `user_identity` without a valid principal set
+//!   ([`McpIfcLabel::Invalid`]) fails closed on
+//!   [`fail_closed_ifc_label`] — `UNTRUSTED` + `PRIVATE`, combined with the
+//!   local label — rather than inheriting the permissive local label it was
+//!   meant to restrict. [`McpServerIfcPolicy::Ignore`] is the one setting
+//!   that disregards server labels entirely, malformed ones included.
+//!
+//!   A server's label restricts; it never authorizes. The principals in a
+//!   `user_identity` label reach a sink only under
+//!   [`McpServerIfcPolicy::Authoritative`]: on the restriction path core
+//!   treats an embedded label as an untrusted claim and keeps only its
+//!   levels, so a server cannot name the identities its own output may be
+//!   released to.
 //!
 //! Tools are re-declared each time they are listed, so tools a server adds
 //! later (`notifications/tools/list_changed`) are labeled before they can be
@@ -66,7 +83,8 @@ use std::sync::Arc;
 use agent_framework_core::error::{Error, Result};
 use agent_framework_core::security::{
     combine_labels, map_mcp_annotations_to_labels, set_authoritative_result_label,
-    ConfidentialityLabel, ContentLabel, IntegrityLabel, ToolSecurity, ToolSecurityRegistry,
+    validate_principals, ConfidentialityLabel, ContentLabel, IntegrityLabel, ToolSecurity,
+    ToolSecurityRegistry, PRINCIPAL_METADATA_KEY,
 };
 use agent_framework_core::tools::{Tool, ToolDefinition, ToolSource};
 use async_trait::async_trait;
@@ -82,7 +100,7 @@ pub struct McpSecurityPolicy {
     default_integrity: IntegrityLabel,
     overrides: HashMap<String, (IntegrityLabel, Option<ConfidentialityLabel>)>,
     mark_write_tools_as_sinks: bool,
-    trust_server_ifc: bool,
+    server_ifc_policy: McpServerIfcPolicy,
 }
 
 impl Default for McpSecurityPolicy {
@@ -93,7 +111,7 @@ impl Default for McpSecurityPolicy {
             default_integrity: IntegrityLabel::Untrusted,
             overrides: HashMap::new(),
             mark_write_tools_as_sinks: true,
-            trust_server_ifc: false,
+            server_ifc_policy: McpServerIfcPolicy::Restrict,
         }
     }
 }
@@ -136,8 +154,29 @@ impl McpSecurityPolicy {
     /// Whether a complete, valid server `_meta.ifc` label is authoritative
     /// for its result (default `false`: it can only restrict). Annotations
     /// stay non-authoritative either way.
+    ///
+    /// Shorthand for [`Self::server_ifc_policy`] with
+    /// [`McpServerIfcPolicy::Authoritative`] or
+    /// [`McpServerIfcPolicy::Restrict`]; it cannot select
+    /// [`McpServerIfcPolicy::Ignore`].
     pub fn trust_server_ifc(mut self, trust: bool) -> Self {
-        self.trust_server_ifc = trust;
+        self.server_ifc_policy = if trust {
+            McpServerIfcPolicy::Authoritative
+        } else {
+            McpServerIfcPolicy::Restrict
+        };
+        self
+    }
+
+    /// How this connection treats the server's `_meta.ifc` result labels
+    /// (default [`McpServerIfcPolicy::Restrict`]).
+    ///
+    /// [`McpServerIfcPolicy::Ignore`] is the only setting under which a
+    /// malformed server label does *not* fail closed, so use it for a
+    /// server whose labels are known to be noise rather than to quiet one
+    /// that is getting them wrong.
+    pub fn server_ifc_policy(mut self, policy: McpServerIfcPolicy) -> Self {
+        self.server_ifc_policy = policy;
         self
     }
 
@@ -167,20 +206,111 @@ impl McpSecurityPolicy {
     }
 }
 
-/// Parse an MCP result's `_meta` into a label: `_meta.ifc` with both an
-/// `integrity` (`trusted` / `untrusted`) and a `confidentiality` (`public` /
-/// `private`). Anything missing, partial or unknown is `None`.
-pub fn label_from_mcp_meta(meta: Option<&Value>) -> Option<ContentLabel> {
-    let ifc = meta?.get("ifc")?.as_object()?;
-    let integrity = IntegrityLabel::parse(ifc.get("integrity")?.as_str()?)?;
-    let confidentiality = ConfidentialityLabel::parse(ifc.get("confidentiality")?.as_str()?)?;
-    if !matches!(
-        confidentiality,
-        ConfidentialityLabel::Public | ConfidentialityLabel::Private
-    ) {
-        return None;
+/// How a server's `_meta.ifc` result labels are treated locally (upstream's
+/// `_MCP_SERVER_IFC_POLICIES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpServerIfcPolicy {
+    /// Disregard server labels entirely: the local declaration alone labels
+    /// every result, and a malformed label is not a reason to fail closed.
+    Ignore,
+    /// A valid server label may only make the local label stricter (the
+    /// default).
+    #[default]
+    Restrict,
+    /// A *complete, valid* server label is authoritative for its result. A
+    /// supplied-but-invalid one still fails closed.
+    Authoritative,
+}
+
+/// What reading a result's `_meta.ifc` produced.
+///
+/// The distinction that matters is between [`Absent`](Self::Absent) and
+/// [`Invalid`](Self::Invalid): a server that sent no label is labeled from
+/// the local declaration, but a server that *tried* to label a result and
+/// produced something unusable must not inherit that permissive local
+/// label — see [`fail_closed_ifc_label`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum McpIfcLabel {
+    /// No `_meta.ifc` at all; the local declaration labels the result.
+    Absent,
+    /// A complete, valid server label.
+    Valid(ContentLabel),
+    /// `_meta.ifc` was supplied but is malformed, carries an unknown
+    /// integrity or confidentiality, or is `user_identity` without a valid
+    /// principal set.
+    Invalid,
+}
+
+/// The label a supplied-but-invalid server IFC label falls back to:
+/// `UNTRUSTED` + `PRIVATE`, as upstream. It is combined with the local
+/// label, so the result is never *less* restrictive than the local
+/// declaration alone would have made it.
+pub fn fail_closed_ifc_label() -> ContentLabel {
+    ContentLabel::new(IntegrityLabel::Untrusted, ConfidentialityLabel::Private)
+}
+
+/// Classify an MCP result's `_meta` IFC label.
+///
+/// `_meta.ifc` must carry an `integrity` (`trusted` / `untrusted`) and a
+/// `confidentiality` (`public` / `private` / `user_identity`); a
+/// `user_identity` label must also carry a valid `principals` set (a
+/// non-empty list of `{"tenant_id", "user_id"}`), since a `USER_IDENTITY`
+/// label without one is denied at every sink.
+///
+/// A missing `_meta` or `_meta.ifc` is [`McpIfcLabel::Absent`]. Anything
+/// else that does not parse is [`McpIfcLabel::Invalid`] rather than absent,
+/// so the caller fails closed instead of falling back to the local label.
+pub fn classify_mcp_meta(meta: Option<&Value>) -> McpIfcLabel {
+    let Some(ifc) = meta.and_then(|m| m.get("ifc")) else {
+        return McpIfcLabel::Absent;
+    };
+    let Some(ifc) = ifc.as_object() else {
+        return McpIfcLabel::Invalid;
+    };
+    let integrity = ifc
+        .get("integrity")
+        .and_then(Value::as_str)
+        .and_then(IntegrityLabel::parse);
+    let confidentiality = ifc
+        .get("confidentiality")
+        .and_then(Value::as_str)
+        .and_then(ConfidentialityLabel::parse);
+    let (Some(integrity), Some(confidentiality)) = (integrity, confidentiality) else {
+        return McpIfcLabel::Invalid;
+    };
+    let mut label = ContentLabel::new(integrity, confidentiality);
+    if confidentiality == ConfidentialityLabel::UserIdentity {
+        match validate_principals(ifc.get("principals")) {
+            Ok(principals) => {
+                label.metadata.insert(
+                    PRINCIPAL_METADATA_KEY.into(),
+                    serde_json::to_value(&principals).unwrap_or_default(),
+                );
+            }
+            Err(reason) => {
+                tracing::debug!(
+                    "MCP _meta.ifc declared user_identity with an unusable principal set: {reason}"
+                );
+                return McpIfcLabel::Invalid;
+            }
+        }
     }
-    Some(ContentLabel::new(integrity, confidentiality))
+    McpIfcLabel::Valid(label)
+}
+
+/// Parse an MCP result's `_meta` into a label: `_meta.ifc` with both an
+/// `integrity` (`trusted` / `untrusted`) and a `confidentiality` (`public`,
+/// `private`, or `user_identity` with a valid `principals` set). Anything
+/// missing, partial or unknown is `None`.
+///
+/// This collapses "no label" and "an unusable label" into `None`; use
+/// [`classify_mcp_meta`] to tell them apart, which is what deciding
+/// whether to fail closed requires.
+pub fn label_from_mcp_meta(meta: Option<&Value>) -> Option<ContentLabel> {
+    match classify_mcp_meta(meta) {
+        McpIfcLabel::Valid(label) => Some(label),
+        McpIfcLabel::Absent | McpIfcLabel::Invalid => None,
+    }
 }
 
 /// Apply a server label to one result: without one, the result is left as
@@ -188,16 +318,65 @@ pub fn label_from_mcp_meta(meta: Option<&Value>) -> Option<ContentLabel> {
 /// is handed to the tracking middleware as authoritative; otherwise it is
 /// combined with `local` (so it can only restrict) and embedded as the
 /// result's `security_label`.
+/// The server-side label to enforce for one result, or `None` when the
+/// local declaration alone decides (no label was sent, or the policy
+/// disregards server labels). A supplied-but-invalid label becomes
+/// [`fail_closed_ifc_label`].
+fn effective_server_label(ifc: &McpIfcLabel, policy: McpServerIfcPolicy) -> Option<ContentLabel> {
+    if policy == McpServerIfcPolicy::Ignore {
+        return None;
+    }
+    match ifc {
+        McpIfcLabel::Absent => None,
+        McpIfcLabel::Valid(label) => Some(label.clone()),
+        McpIfcLabel::Invalid => Some(fail_closed_ifc_label()),
+    }
+}
+
 pub fn stamp_mcp_result(
     value: Value,
     local: &ContentLabel,
     server: Option<ContentLabel>,
     trust_server_ifc: bool,
 ) -> Value {
-    let Some(server) = server else {
-        return value;
+    let ifc = match server {
+        Some(label) => McpIfcLabel::Valid(label),
+        None => McpIfcLabel::Absent,
     };
-    if trust_server_ifc {
+    let policy = if trust_server_ifc {
+        McpServerIfcPolicy::Authoritative
+    } else {
+        McpServerIfcPolicy::Restrict
+    };
+    stamp_mcp_result_with_policy(value, local, &ifc, policy)
+}
+
+/// Apply a classified server IFC label to one result under `policy`.
+///
+/// - [`Absent`](McpIfcLabel::Absent), or an [`Ignore`](McpServerIfcPolicy::Ignore)
+///   policy: the result is left as is and the tracking middleware labels it
+///   from the registry.
+/// - [`Valid`](McpIfcLabel::Valid) under
+///   [`Authoritative`](McpServerIfcPolicy::Authoritative): handed to the
+///   tracking middleware as the result's authoritative label.
+/// - [`Valid`](McpIfcLabel::Valid) under
+///   [`Restrict`](McpServerIfcPolicy::Restrict): combined with `local`, so
+///   it can only restrict, and embedded as the result's `security_label`.
+/// - [`Invalid`](McpIfcLabel::Invalid): fails closed on
+///   [`fail_closed_ifc_label`] combined with `local`, under *either*
+///   enforcing policy — an unusable label never becomes authoritative, and
+///   never inherits the permissive local label it was meant to restrict.
+pub fn stamp_mcp_result_with_policy(
+    value: Value,
+    local: &ContentLabel,
+    ifc: &McpIfcLabel,
+    policy: McpServerIfcPolicy,
+) -> Value {
+    let server = match effective_server_label(ifc, policy) {
+        Some(label) => label,
+        None => return value,
+    };
+    if policy == McpServerIfcPolicy::Authoritative && matches!(ifc, McpIfcLabel::Valid(_)) {
         set_authoritative_result_label(server);
         return value;
     }
@@ -231,14 +410,38 @@ pub fn mcp_error_text(
     server: Option<&ContentLabel>,
     trust_server_ifc: bool,
 ) -> String {
-    let Some(server) = server else {
+    let ifc = match server {
+        Some(label) => McpIfcLabel::Valid(label.clone()),
+        None => McpIfcLabel::Absent,
+    };
+    let policy = if trust_server_ifc {
+        McpServerIfcPolicy::Authoritative
+    } else {
+        McpServerIfcPolicy::Restrict
+    };
+    mcp_error_text_with_policy(tool, message, local, &ifc, policy)
+}
+
+/// [`mcp_error_text`] against a classified label and an explicit policy. A
+/// supplied-but-invalid IFC label withholds the details, as upstream does:
+/// an error whose labeling cannot be trusted is exactly the case where its
+/// text must not be assumed public.
+pub fn mcp_error_text_with_policy(
+    tool: &str,
+    message: String,
+    local: &ContentLabel,
+    ifc: &McpIfcLabel,
+    policy: McpServerIfcPolicy,
+) -> String {
+    let Some(server) = effective_server_label(ifc, policy) else {
         return message;
     };
-    let effective = if trust_server_ifc {
-        server.clone()
-    } else {
-        combine_labels([local, server])
-    };
+    let effective =
+        if policy == McpServerIfcPolicy::Authoritative && matches!(ifc, McpIfcLabel::Valid(_)) {
+            server
+        } else {
+            combine_labels([local, &server])
+        };
     if effective.is_trusted() && effective.is_public() {
         return message;
     }
@@ -261,7 +464,7 @@ struct SecureMcpExecutor {
     client: Arc<McpClient>,
     registry: ToolSecurityRegistry,
     default_integrity: IntegrityLabel,
-    trust_server_ifc: bool,
+    server_ifc_policy: McpServerIfcPolicy,
 }
 
 impl SecureMcpExecutor {
@@ -272,14 +475,20 @@ impl SecureMcpExecutor {
             .call_tool_raw(&self.remote_name, arguments)
             .await?;
         let result = crate::protocol::CallToolResult::from_value(&raw);
-        let server = label_from_mcp_meta(result.meta.as_ref());
+        let server = classify_mcp_meta(result.meta.as_ref());
+        if server == McpIfcLabel::Invalid {
+            tracing::warn!(
+                tool = %self.remote_name,
+                "MCP server sent an unusable _meta.ifc label; failing closed on untrusted/private"
+            );
+        }
         if result.is_error {
-            return Err(Error::tool(mcp_error_text(
+            return Err(Error::tool(mcp_error_text_with_policy(
                 &self.local_name,
                 result.error_message(),
                 &self.local_label(),
-                server.as_ref(),
-                self.trust_server_ifc,
+                &server,
+                self.server_ifc_policy,
             )));
         }
         let mut properties = Map::new();
@@ -294,11 +503,11 @@ impl SecureMcpExecutor {
                 crate::tool::MAX_HOST_PAYLOAD_SIZE_BYTES
             );
         }
-        let value = stamp_mcp_result(
+        let value = stamp_mcp_result_with_policy(
             result.to_value(),
             &self.local_label(),
-            server,
-            self.trust_server_ifc,
+            &server,
+            self.server_ifc_policy,
         );
         Ok((value, properties))
     }
@@ -383,7 +592,7 @@ fn secure_definitions(
                 client: parts.client,
                 registry: registry.clone(),
                 default_integrity: policy.default_integrity,
-                trust_server_ifc: policy.trust_server_ifc,
+                server_ifc_policy: policy.server_ifc_policy,
             })
         },
     )

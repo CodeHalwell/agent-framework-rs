@@ -149,6 +149,21 @@ pub(crate) fn canonical_principals(
     Ok(out)
 }
 
+/// Validate a `USER_IDENTITY` principal-set declaration as it appears in
+/// label metadata (under [`PRINCIPAL_METADATA_KEY`], or in an MCP server's
+/// `_meta.ifc`): a non-empty sequence of `{"tenant_id", "user_id"}` objects
+/// with non-empty string identifiers. Returns the canonical (deduplicated,
+/// sorted) set, or an `Err` naming the problem.
+///
+/// Use it to decide whether a principal set *arriving from outside* is
+/// usable before building a label from it: a `USER_IDENTITY` label whose
+/// principals do not validate is denied at every sink by
+/// [`check_confidentiality_allowed`], so a caller that cannot validate
+/// must fail closed rather than drop the restriction.
+pub fn validate_principals(value: Option<&Value>) -> Result<Vec<Principal>, String> {
+    canonical_principals(value, "principals").map(|set| set.into_iter().collect())
+}
+
 /// The serialized canonical form of a principal set.
 pub(crate) fn principal_list<'a>(principals: impl IntoIterator<Item = &'a Principal>) -> Value {
     Value::Array(

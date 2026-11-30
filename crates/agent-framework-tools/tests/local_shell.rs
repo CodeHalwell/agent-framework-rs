@@ -286,6 +286,43 @@ async fn missing_shell_is_an_execution_error() {
     assert!(matches!(err, ShellError::Execution(_)), "{err:?}");
 }
 
+/// A shell named by a relative path is resolved against the current
+/// directory — which, for a shell tool, is somewhere the model's own
+/// commands may be able to write. It is refused rather than run.
+#[tokio::test]
+async fn a_relative_shell_path_is_refused_rather_than_resolved() {
+    for mode in [ShellMode::Stateless, ShellMode::Persistent] {
+        let tool = unsafe_builder(mode).shell(["./sh"]).build().unwrap();
+        let err = tool.run("echo hi", None).await.unwrap_err();
+        assert!(
+            matches!(err, ShellError::Config(_)),
+            "{mode:?} should refuse a relative shell path: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("fully qualified"),
+            "{mode:?}: {err}"
+        );
+    }
+}
+
+/// A bare shell name is resolved on `PATH` and nowhere else, and the run
+/// still works: the hardening must not break the ordinary configuration.
+#[tokio::test]
+async fn a_bare_shell_name_still_runs_resolved_from_path() {
+    let tool = stateless().shell(["sh", "-c"]).build().unwrap();
+    let result = tool.run("echo resolved", None).await.unwrap();
+    assert_eq!(result.stdout.trim(), "resolved");
+
+    // ...but one that is not on PATH is reported as such, rather than being
+    // handed to the OS to find somewhere else.
+    let tool = stateless()
+        .shell(["definitely-not-a-real-binary-af", "-c"])
+        .build()
+        .unwrap();
+    let err = tool.run("echo hi", None).await.unwrap_err();
+    assert!(err.to_string().contains("was not found on PATH"), "{err}");
+}
+
 // ---------------------------------------------------------------- policy and audit
 
 #[tokio::test]

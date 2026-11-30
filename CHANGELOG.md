@@ -7,11 +7,86 @@ may break APIs).
 
 ## [Unreleased]
 
-Upstream drift from the window ending at `e2f52bc5` (2026-11-15) — a
-fortnight and 198 upstream commits — recorded in
-[`docs/drift/2026-11-16-e2f52bc5.md`](docs/drift/2026-11-16-e2f52bc5.md),
-together with a re-check of the official Azure SDK for Rust crates in
+Upstream drift from two windows: the one ending at `f8ade3e9` (2026-11-17),
+recorded in
+[`docs/drift/2026-11-30-f8ade3e9.md`](docs/drift/2026-11-30-f8ade3e9.md),
+and the one ending at `e2f52bc5` (2026-11-15) — a fortnight and 198
+upstream commits — recorded in
+[`docs/drift/2026-11-16-e2f52bc5.md`](docs/drift/2026-11-16-e2f52bc5.md).
+Both passes re-checked the official Azure SDK for Rust crates in
 [`docs/azure-rust-sdk.md`](docs/azure-rust-sdk.md).
+
+### Security
+
+- **An MCP server's unusable information-flow label now fails closed**
+  instead of being replaced by the permissive local one (upstream #9879).
+  FIDES lets an MCP server label its own results through `_meta.ifc`, and
+  such a label may only make the local declaration stricter — but a label
+  that was *supplied* and could not be parsed was indistinguishable from no
+  label at all, so the server's restriction was discarded and the local
+  declaration applied instead (`TRUSTED` + `PUBLIC` for a tool declared
+  trusted). A truncated or corrupted label therefore upgraded a result to
+  the most permissive label in the lattice. Separately,
+  `user_identity` — the *most* restrictive confidentiality there is — was
+  the one value the parser refused, so a server marking a result as
+  restricted to a named identity had that restriction dropped and the
+  result treated as public.
+
+  Parsing is now three-valued (`McpIfcLabel::Absent` / `Valid` /
+  `Invalid`). An absent label still means the local declaration applies; a
+  valid one restricts (or is authoritative) as before, now including
+  `user_identity` with a valid `principals` set; and an invalid one fails
+  closed on `UNTRUSTED` + `PRIVATE` combined with the local label, under
+  either enforcing policy — an unusable label never becomes authoritative.
+  A server's label still only ever *restricts*: on the restriction path an
+  embedded label contributes its levels and not its metadata, so a server
+  cannot name the identities its own output may be released to.
+
+  New: `McpIfcLabel`, `McpServerIfcPolicy`, `classify_mcp_meta`,
+  `fail_closed_ifc_label`, `stamp_mcp_result_with_policy`,
+  `mcp_error_text_with_policy`, `McpSecurityPolicy::server_ifc_policy`, and
+  `agent_framework_core::security::validate_principals`.
+  `label_from_mcp_meta`, `stamp_mcp_result`, `mcp_error_text` and
+  `trust_server_ifc` keep their signatures and behaviour for existing
+  callers.
+
+- **The shell tools no longer let the OS resolve a bare program name**
+  (upstream #10229, #10266, #10318). `Command::new("docker")` and
+  `Command::new("bash")` leave the lookup to the OS, and `CreateProcess` on
+  Windows searches the launching application's directory and **the current
+  directory** before `PATH` — so an executable dropped into a shell tool's
+  working directory, somewhere the model's own commands may be able to
+  write, would be run by the host, outside the container meant to be the
+  security boundary. The container runtime was spawned by bare name (even
+  though `is_docker_available` resolved it first and discarded the result),
+  an explicitly configured shell (`.shell("bash")`, `AGENT_FRAMEWORK_SHELL`)
+  was used verbatim, and `which()` honoured `PATH` entries that depend on
+  the current directory — an empty entry, or a relative one such as `.`.
+
+  Every external program is now resolved through `resolve_program`: a bare
+  name on `PATH` and nowhere else, and a value naming a path must be fully
+  qualified, since a relative path like `./docker` is resolved against the
+  current directory. `which()` skips every non-absolute `PATH` entry.
+  Resolution happens at the spawn sites, so `DockerShellToolBuilder::build`
+  stays independent of the environment and `resolve_shell` keeps returning
+  a configured name as written; `argv[0]` is unchanged, so `docker exec`
+  argv and error messages read as configured. Cleanup paths that run from
+  `Drop` resolve eagerly and log rather than failing silently.
+
+  **Possibly breaking for a caller that configured a relative path**, such
+  as `.docker_binary("./docker")` or `.shell(["./sh"])`: that is now a
+  configuration error rather than a current-directory lookup. Absolute
+  paths and bare names on `PATH` are unaffected.
+
+- **The MCP HTTP transport bounds its response bodies** (upstream #10345).
+  `call` read the JSON-RPC body with `Response::json()` and both error
+  bodies with `Response::text()`, none of which bound anything, so an MCP
+  server could answer with an endless or enormous body and make the client
+  allocate until it died — while the SSE path on the same transport was
+  already capped at 16 MiB per event and 64 MiB per body. The JSON path now
+  shares that 64 MiB budget and error bodies get 64 KiB, enforced against
+  the bytes as they arrive rather than against a `Content-Length` that may
+  be absent or untrue.
 
 ### Fixed
 
