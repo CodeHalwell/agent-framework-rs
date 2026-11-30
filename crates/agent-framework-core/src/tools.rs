@@ -852,7 +852,10 @@ fn narrow_integer_arguments(arguments: &mut Value, parameters: &Value) {
         }
         // A float outside the integer range cannot be narrowed without
         // changing the value, so it is left for `serde` to reject.
-        let narrowed = if number >= 0.0 && number <= u64::MAX as f64 {
+        // `u64::MAX as f64` rounds *up* to 2^64, which `as u64` would then
+        // saturate to 2^64 - 1, so the upper bound is exclusive. `i64::MIN`
+        // is exactly representable, so its bound can be inclusive.
+        let narrowed = if number >= 0.0 && number < u64::MAX as f64 {
             serde_json::Number::from(number as u64)
         } else if number >= i64::MIN as f64 && number <= i64::MAX as f64 {
             serde_json::Number::from(number as i64)
@@ -1173,6 +1176,32 @@ mod tests {
     // endregion
 
     // region: whole-number floats for integer parameters (upstream #9852)
+
+    #[test]
+    fn a_float_at_the_u64_boundary_is_not_narrowed_to_a_different_value() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"n": {"type": "integer"}}
+        });
+        // 2^64 is a whole number, but no u64 holds it: narrowing would
+        // saturate it to 2^64 - 1. It must reach the tool unchanged instead.
+        let two_pow_64 = 18_446_744_073_709_551_616.0_f64;
+        let mut args = serde_json::json!({"n": two_pow_64});
+        narrow_integer_arguments(&mut args, &schema);
+        assert!(args["n"].is_f64(), "{args}");
+        assert_eq!(args["n"].as_f64(), Some(two_pow_64));
+
+        // The largest whole float below it still narrows, exactly.
+        let below = 18_446_744_073_709_549_568.0_f64; // 2^64 - 2048
+        let mut args = serde_json::json!({"n": below});
+        narrow_integer_arguments(&mut args, &schema);
+        assert_eq!(args["n"].as_u64(), Some(18_446_744_073_709_549_568));
+
+        // And the negative bound is exact.
+        let mut args = serde_json::json!({"n": i64::MIN as f64});
+        narrow_integer_arguments(&mut args, &schema);
+        assert_eq!(args["n"].as_i64(), Some(i64::MIN));
+    }
 
     #[derive(serde::Deserialize, schemars::JsonSchema)]
     struct CountArgs {
