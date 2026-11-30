@@ -83,8 +83,11 @@ fn attributed_user_ids(messages: &[Message], provided: Option<&str>) -> Option<V
 }
 
 /// Resolve the acting user id for a batch of messages: the id of its **last**
-/// message under [`attributed_user_ids`], which is what a response-phase
-/// evaluation should be attributed to.
+/// message under the per-message attribution [`ContentProcessor::evaluate`]
+/// uses, which is what a response-phase evaluation should be attributed to.
+/// A valid-GUID `provided` id overrides every message; otherwise a message
+/// takes its own valid-GUID `user_id` property or author name, and one with
+/// neither inherits the latest explicit identity before it.
 ///
 /// `None` when no id could be resolved; callers must treat that as "cannot
 /// evaluate" and fail closed (see [`ContentProcessor::evaluate`]).
@@ -339,7 +342,8 @@ impl ContentProcessor {
     }
 
     /// Evaluate `messages` for policy violations, attributing each message to
-    /// its own user id per [`attributed_user_ids`] (`provided_user_id` is an
+    /// its own user id — its valid-GUID `user_id` property or author name,
+    /// else the latest explicit identity before it (`provided_user_id` is an
     /// override that lets a response-phase evaluation reuse the id resolved
     /// during the prompt phase, matching Python's
     /// `process_messages(..., user_id=resolved_user_id)`).
