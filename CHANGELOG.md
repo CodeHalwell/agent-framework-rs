@@ -7,6 +7,8 @@ may break APIs).
 
 ## [Unreleased]
 
+## [0.16.0] — 2026-11-30
+
 Upstream drift from two windows: the one ending at `f8ade3e9` (2026-11-17),
 recorded in [`docs/drift/2026-11-23-f8ade3e9.md`](docs/drift/2026-11-23-f8ade3e9.md)
 and its follow-up
