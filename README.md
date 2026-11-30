@@ -1,5 +1,7 @@
 # agent-framework-rs
 
+![Copper workflow paths split across three parallel executors and rejoin at one output. A blue checkpoint sits on the middle path.](docs/assets/readme-banner.webp)
+
 A Rust implementation of the [Microsoft Agent Framework](https://github.com/microsoft/agent-framework)
 for building AI agents and multi-agent workflows.
 
