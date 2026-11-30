@@ -67,7 +67,10 @@ Both passes re-checked the official Azure SDK for Rust crates in
   Every external program is now resolved through `resolve_program`: a bare
   name on `PATH` and nowhere else, and a value naming a path must be fully
   qualified, since a relative path like `./docker` is resolved against the
-  current directory. `which()` skips every non-absolute `PATH` entry.
+  current directory. `which()` skips every non-absolute `PATH` entry. The
+  `PATH` searched is the one the child will run with: a tool that
+  configures its own environment (`.env("PATH", …)`) is resolved against
+  that, as the spawn itself would have, not against the host's.
   Resolution happens at the spawn sites, so `DockerShellToolBuilder::build`
   stays independent of the environment and `resolve_shell` keeps returning
   a configured name as written; `argv[0]` is unchanged, so `docker exec`
@@ -89,7 +92,35 @@ Both passes re-checked the official Azure SDK for Rust crates in
   the bytes as they arrive rather than against a `Content-Length` that may
   be absent or untrue.
 
+- **A malformed bracketed `Host` header no longer passes the hosting
+  allowlist** (upstream #9712). `strip_port` reduced `[::1]evil.example` or
+  `[::1]:notaport` to `[::1]`, so a request naming an attacker's host
+  matched a loopback allowlist — the DNS-rebinding defence the allowlist
+  exists for. Anything after the closing bracket other than a numeric
+  `:port` now fails the comparison.
+
 ### Fixed
+
+- **Anthropic citations are no longer dropped** (upstream #9898).
+  `char_location` citations read the wire key `title`, which they do not
+  carry, so every one lost its title; it now reads `document_title`, like
+  its siblings. A streamed `citations_delta` was ignored, so citations only
+  appeared on non-streamed responses; it is now surfaced as an annotation
+  merged onto the text it cites.
+- **Tool parameter schemas have a canonical key order** (upstream #8960).
+  `bson`, through `agent-framework-mongodb`, enables
+  `serde_json/preserve_order` for the whole build graph, so the key order of
+  every tool schema in a process depended on which crates were linked —
+  enough to defeat a provider's prompt cache across builds. Object keys are
+  now sorted recursively; arrays are never reordered.
+- **A whole-number float satisfies an `integer` tool parameter** (upstream
+  #9852). A model that sends `3.0` for an `integer` parameter got a
+  deserialization error it could not fix by rephrasing; the value now
+  reaches the tool as `3`. A float that no integer type can hold exactly is
+  left alone for `serde` to reject.
+- **An AG-UI tool call that is still open starts once** (upstream #9770),
+  however many times a provider repeats its name across argument fragments.
+  A later, distinct call that reuses the id still starts.
 
 - **Cached prompt tokens are now counted in `input_token_count`** on
   `agent-framework-anthropic`, `agent-framework-bedrock` and
@@ -128,6 +159,15 @@ Both passes re-checked the official Azure SDK for Rust crates in
   `finishReason` cleared, which the non-streaming path missed too.
 
 ### Changed
+
+- **Purview documents that binary content is classified as text**
+  (upstream #10103).
+- **`SCOPE.md` records three gaps that drift passes kept rediscovering**:
+  exposing agents and workflows *as* MCP tools (`hosting-mcp`), the Oracle
+  and NVIDIA NIM connectors, and the session-based GitHub Copilot agent;
+  and it settles the "prefer an injected client over connection settings"
+  series as inapplicable, since `new(...)` and `from_env()` are separate
+  entry points here.
 
 - **Breaking (telemetry): the workflow run span follows the OpenTelemetry
   GenAI conventions** (upstream #9900, .NET #9899, flagged breaking in
