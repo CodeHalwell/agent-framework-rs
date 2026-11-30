@@ -781,14 +781,10 @@ async fn clones_share_the_persistent_shell() {
     tool.close().await.unwrap();
 }
 
-/// Write an executable `#!/bin/sh` script called `name` into `dir`.
+/// Write an executable `#!/bin/sh` script called `name` into `dir` (through
+/// `install_executable`, so exec'ing it cannot race another test's fork).
 fn plant_script(dir: &std::path::Path, name: &str, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    let mut perms = std::fs::metadata(&path).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&path, perms).unwrap();
+    common::install_executable(&dir.join(name), &format!("#!/bin/sh\n{body}\n"));
 }
 
 /// A shell named by bare name is resolved against the `PATH` the *child*

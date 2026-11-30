@@ -72,3 +72,40 @@ pub async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
     }
     cond()
 }
+
+/// Create an executable file at `path` holding `contents`, without this
+/// process ever holding a writable descriptor for it.
+///
+/// Writing an executable and then exec'ing it races with every other test
+/// thread in the binary: a child forked while the file is open for writing
+/// inherits that descriptor until it execs, and exec'ing the file in that
+/// window fails with ETXTBSY ("Text file busy"). The descriptor is opened
+/// `O_CLOEXEC`, which narrows the window but cannot close it, because the
+/// fork comes from another thread. Letting a short-lived `/bin/sh` child
+/// write the file keeps the descriptor out of this process entirely, so
+/// there is nothing for a sibling fork to inherit and no busy state to wait
+/// out.
+pub fn install_executable(path: &std::path::Path, contents: &str) {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"cat > "$1" && chmod 755 "$1""#)
+        .arg("sh")
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn /bin/sh to install an executable");
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(contents.as_bytes())
+        .expect("write the executable's contents");
+    let status = child.wait().expect("wait for /bin/sh");
+    assert!(
+        status.success(),
+        "installing {} failed: {status}",
+        path.display()
+    );
+}
