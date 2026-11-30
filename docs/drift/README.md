@@ -9,12 +9,12 @@ landed was verified (full workspace build, `cargo test`, clippy
 
 **Current upstream baseline: `f8ade3e9` (2026-11-17).**
 
-> The 2026-11-30 pass could not reach `microsoft/agent-framework` at all:
-> the fork it reads was thirteen days stale, and real upstream is neither
+> The 2026-11-23 and 2026-11-30 passes could not reach `microsoft/agent-framework` at all:
+> the fork they read stopped at 2026-11-17, and real upstream is neither
 > credentialed nor attachable in that environment (a same-named repository
-> already occupies the checkout path). Its baseline is therefore the fork's
+> already occupies the checkout path). The baseline is therefore the fork's
 > tip rather than upstream's, and the next pass inherits roughly four weeks
-> rather than two. See the window note in that pass.
+> rather than two. See the window note in the round-2 pass.
 >
 > Upstream rewrote its main into a single linear history after the
 > 2026-10-19 pass, so `9d308951` (and every earlier baseline SHA) no longer
@@ -38,7 +38,8 @@ unchanged baseline takes the same SHA plus a short suffix.
 
 | File | Pass |
 |---|---|
-| [`2026-11-30-f8ade3e9`](2026-11-30-f8ade3e9.md) | Post-`e2f52bc5` drift (a thin, dotnet-only window) + the FIDES/shell/bounded-read queue + Azure-ecosystem review (checked against `f8ade3e9`, 2026-11-17) |
+| [`2026-11-30-f8ade3e9-round-2`](2026-11-30-f8ade3e9-round-2.md) | The queue: FIDES MCP labels, shell program resolution, bounded MCP reads, plus the fixes from an unmerged 2026-11-09 branch, and the PR #66 review round (same upstream baseline, `f8ade3e9`) |
+| [`2026-11-23-f8ade3e9`](2026-11-23-f8ade3e9.md) | Post-`e2f52bc5` drift (2 days, 6 commits, no Python change) + a package-level cross-check of all 44 upstream packages, which found `hosting-mcp` unported since September + Azure-ecosystem review (checked against `f8ade3e9`, 2026-11-17) |
 | [`2026-11-16-e2f52bc5`](2026-11-16-e2f52bc5.md) | Post-`ca65085e` drift (a fortnight, 198 commits) + Azure-ecosystem review (checked against `e2f52bc5`, 2026-11-15) |
 | [`2026-11-02-ca65085e-round-5`](2026-11-02-ca65085e-round-5.md) | Parity push: harness, evaluation, Qdrant, Postgres, Valkey, cloud streaming (same upstream baseline, `ca65085e`) |
 | [`2026-11-02-ca65085e-round-4`](2026-11-02-ca65085e-round-4.md) | Clearing the queue: Redis scope leak, AG-UI error echo, User-Agent, transport errors and more (same upstream baseline, `ca65085e`) |

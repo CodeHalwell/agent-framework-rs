@@ -8,8 +8,9 @@ may break APIs).
 ## [Unreleased]
 
 Upstream drift from two windows: the one ending at `f8ade3e9` (2026-11-17),
-recorded in
-[`docs/drift/2026-11-30-f8ade3e9.md`](docs/drift/2026-11-30-f8ade3e9.md),
+recorded in [`docs/drift/2026-11-23-f8ade3e9.md`](docs/drift/2026-11-23-f8ade3e9.md)
+and its follow-up
+[`docs/drift/2026-11-30-f8ade3e9-round-2.md`](docs/drift/2026-11-30-f8ade3e9-round-2.md),
 and the one ending at `e2f52bc5` (2026-11-15) — a fortnight and 198
 upstream commits — recorded in
 [`docs/drift/2026-11-16-e2f52bc5.md`](docs/drift/2026-11-16-e2f52bc5.md).
