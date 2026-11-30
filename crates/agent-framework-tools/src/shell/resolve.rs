@@ -1,5 +1,7 @@
 //! Shell discovery: which shell binary runs the commands, and with what flags.
 
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use super::types::ShellError;
@@ -158,8 +160,43 @@ fn platform_default(interactive: bool) -> Result<Vec<String>, ShellError> {
 /// would make its guarantee untrue for anyone whose `PATH` happens to
 /// carry one, so they are ignored rather than searched.
 pub(crate) fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    which_in(std::env::split_paths(&path), name)
+    which_on(name, std::env::var_os("PATH").as_deref())
+}
+
+/// [`which`] against an explicit `PATH` value rather than this process's.
+fn which_on(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    which_in(std::env::split_paths(path?), name)
+}
+
+/// The `PATH` a child spawned with the tool's environment `env` will see.
+///
+/// A tool with no configured environment inherits this process's, so the
+/// child sees this process's `PATH`. A tool with one runs with *exactly*
+/// that map (the spawn clears the inherited environment first), so a `PATH`
+/// it sets is the one that counts — and resolving against this process's
+/// instead would either miss a shell that exists only there or, worse,
+/// launch a different binary of the same name. A configured environment
+/// that sets no `PATH` (a `clean_env` one) falls back to this process's:
+/// its entries are filtered to absolute directories like any other, so
+/// that is a strict, current-directory-free lookup rather than whatever the
+/// platform's default search would do. On Windows the key is matched
+/// without regard to case, as the OS does.
+pub(crate) fn effective_path(env: Option<&HashMap<String, String>>) -> Option<OsString> {
+    let configured = env.and_then(|env| {
+        env.get("PATH").or_else(|| {
+            if cfg!(windows) {
+                env.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                    .map(|(_, v)| v)
+            } else {
+                None
+            }
+        })
+    });
+    match configured {
+        Some(path) => Some(OsString::from(path)),
+        None => std::env::var_os("PATH"),
+    }
 }
 
 /// [`which`] over an explicit entry list, so the entry-skipping rule can be
@@ -221,6 +258,17 @@ fn is_executable(path: &Path) -> bool {
 /// against the current directory, which is the case being closed, so it is
 /// rejected rather than silently resolved.
 pub(crate) fn resolve_program(configured: &str) -> Result<PathBuf, ShellError> {
+    resolve_program_on(configured, std::env::var_os("PATH").as_deref())
+}
+
+/// [`resolve_program`] against an explicit `PATH` — the child's
+/// [`effective_path`] — rather than this process's. Every rule is the same:
+/// a path must be fully qualified, and only absolute `PATH` entries are
+/// searched.
+pub(crate) fn resolve_program_on(
+    configured: &str,
+    path_var: Option<&OsStr>,
+) -> Result<PathBuf, ShellError> {
     let name = configured.trim();
     if name.is_empty() {
         return Err(ShellError::Config(
@@ -243,7 +291,7 @@ pub(crate) fn resolve_program(configured: &str) -> Result<PathBuf, ShellError> {
         }
         return Ok(path.to_path_buf());
     }
-    which(name).ok_or_else(|| {
+    which_on(name, path_var).ok_or_else(|| {
         ShellError::Execution(format!(
             "{name:?} was not found on PATH (it is resolved on PATH only, never from the \
              current directory)"
@@ -385,6 +433,41 @@ mod tests {
     fn which_finds_sh() {
         assert!(which("sh").is_some());
         assert!(which("definitely-not-a-real-binary-af").is_none());
+    }
+
+    #[test]
+    fn effective_path_is_the_configured_one_when_set_else_the_hosts() {
+        let host = std::env::var_os("PATH");
+        assert_eq!(effective_path(None), host, "no configured environment");
+
+        let mut env = HashMap::new();
+        env.insert("HOME".to_string(), "/tmp".to_string());
+        assert_eq!(
+            effective_path(Some(&env)),
+            host,
+            "a configured environment that sets no PATH falls back to the host's"
+        );
+
+        env.insert("PATH".to_string(), "/opt/custom/bin".to_string());
+        assert_eq!(
+            effective_path(Some(&env)),
+            Some(OsString::from("/opt/custom/bin"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_program_on_searches_only_the_given_path() {
+        // `sh` is on every Unix host PATH, but not on this one.
+        let err = resolve_program_on("sh", Some(OsStr::new("/definitely/not/a/dir"))).unwrap_err();
+        assert!(err.to_string().contains("was not found on PATH"), "{err}");
+        assert!(
+            resolve_program_on("sh", None).is_err(),
+            "no PATH, nothing found"
+        );
+        // A fully qualified path does not consult PATH at all.
+        let sh = resolve_program("sh").unwrap();
+        assert_eq!(resolve_program_on(&sh.to_string_lossy(), None).unwrap(), sh);
     }
 
     #[test]

@@ -424,7 +424,10 @@ pub(crate) async fn run_stateless(
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| ShellError::Config("shell argv is empty".into()))?;
-    let mut cmd = Command::new(super::resolve::resolve_program(program)?);
+    let mut cmd = Command::new(super::resolve::resolve_program_on(
+        program,
+        super::resolve::effective_path(env).as_deref(),
+    )?);
     cmd.args(args).arg(command);
     apply_env(&mut cmd, workdir, env);
     run_to_completion(cmd, timeout, max_output_bytes, None).await

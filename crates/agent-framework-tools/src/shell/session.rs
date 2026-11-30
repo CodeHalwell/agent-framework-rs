@@ -348,7 +348,10 @@ impl ShellSession {
             .argv
             .split_first()
             .ok_or_else(|| ShellError::Config("shell argv is empty".into()))?;
-        let mut cmd = Command::new(super::resolve::resolve_program(program)?);
+        let mut cmd = Command::new(super::resolve::resolve_program_on(
+            program,
+            super::resolve::effective_path(self.env.as_ref()).as_deref(),
+        )?);
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
