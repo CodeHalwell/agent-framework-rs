@@ -500,3 +500,50 @@ async fn an_oversized_error_body_is_not_buffered_into_the_error_message() {
 
     let _ = server.join();
 }
+
+/// A JSON-RPC body with invalid UTF-8 inside a string is rejected, as
+/// `Response::json()` rejected it. Decoding the body lossily before parsing
+/// would turn the bad byte into U+FFFD and hand back an altered result —
+/// here, a different account id — as if the server had sent it.
+#[tokio::test]
+async fn a_json_response_with_invalid_utf8_is_rejected_not_altered() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener local addr");
+
+    let server = std::thread::spawn(move || {
+        let mut stream = accept_with_timeout(&listener);
+        let body = read_http_request(&mut stream);
+        let request: Value = serde_json::from_slice(&body).expect("parse JSON-RPC request body");
+        let id = request
+            .get("id")
+            .cloned()
+            .unwrap_or(Value::Null)
+            .to_string();
+        let mut payload =
+            format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"account":"acct-"#).into_bytes();
+        payload.push(0xff);
+        payload.extend_from_slice(br#""}}"#);
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(&payload);
+        stream.write_all(&response).expect("write response");
+        stream.flush().expect("flush response");
+    });
+
+    let url = format!("http://{addr}/mcp");
+    let transport = McpStreamableHttpTransport::new(url, Default::default(), None).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), transport.call("ping", json!({})))
+        .await
+        .expect("client call timed out");
+    match result {
+        Err(err) => assert!(
+            err.to_string().contains("invalid MCP JSON response"),
+            "{err}"
+        ),
+        Ok(value) => panic!("invalid UTF-8 was accepted and altered: {value}"),
+    }
+    server.join().expect("loopback server thread panicked");
+}
