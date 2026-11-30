@@ -109,9 +109,9 @@ mod tracking;
 
 pub use config::{SecureAgentConfig, SecureAgentConfigBuilder, DEFAULT_SOURCE_ID};
 pub use labels::{
-    check_confidentiality_allowed, combine_labels, ConfidentialityLabel, ContentLabel,
-    ContentVariableStore, IntegrityLabel, LabeledMessage, Principal, VariableReferenceContent,
-    PRINCIPAL_METADATA_KEY,
+    check_confidentiality_allowed, combine_labels, validate_principals, ConfidentialityLabel,
+    ContentLabel, ContentVariableStore, IntegrityLabel, LabeledMessage, Principal,
+    VariableReferenceContent, PRINCIPAL_METADATA_KEY,
 };
 pub use mcp::{apply_mcp_security_labels, map_mcp_annotations_to_labels, mcp_tool_security};
 pub use policy::{

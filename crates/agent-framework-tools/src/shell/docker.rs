@@ -154,10 +154,10 @@ pub(crate) fn validate_extra_run_args(args: &[String]) -> Result<(), ShellError>
 
 /// Whether `binary` is on `PATH` and its daemon answers `version`.
 pub async fn is_docker_available(binary: &str) -> bool {
-    if super::resolve::which(binary).is_none() && !std::path::Path::new(binary).is_file() {
+    let Ok(program) = super::resolve::resolve_program(binary) else {
         return false;
-    }
-    let mut cmd = Command::new(binary);
+    };
+    let mut cmd = Command::new(program);
     cmd.args(["version", "--format", "{{.Server.Version}}"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -478,11 +478,31 @@ struct ContainerCleanup {
 }
 
 impl ContainerCleanup {
+    /// The container runtime is resolved to an absolute path **here**,
+    /// because `Drop` cannot report an error: by the time the cleanup runs
+    /// there is nowhere to return a resolution failure to. Failing to
+    /// resolve leaves the cleanup unarmed and logs it, which is the same
+    /// outcome the spawn-failure branch already has.
     fn new(binary: &str, name: &str) -> Self {
-        Self {
-            binary: binary.to_string(),
-            name: name.to_string(),
-            armed: true,
+        match super::resolve::resolve_program(binary) {
+            Ok(program) => Self {
+                binary: program.to_string_lossy().into_owned(),
+                name: name.to_string(),
+                armed: true,
+            },
+            Err(err) => {
+                tracing::error!(
+                    container = %name,
+                    error = %err,
+                    "cannot resolve the container runtime, so a cancelled start cannot be \
+                     cleaned up; the container may be leaked"
+                );
+                Self {
+                    binary: binary.to_string(),
+                    name: name.to_string(),
+                    armed: false,
+                }
+            }
         }
     }
 
@@ -599,7 +619,20 @@ impl Drop for CancelReap<'_> {
             return;
         }
         let c = &self.inner.config;
-        let binary = c.docker_binary.clone();
+        // Resolved here: the reap runs on a detached thread from `Drop`,
+        // which has nowhere to report a resolution failure to.
+        let binary = match super::resolve::resolve_program(&c.docker_binary) {
+            Ok(program) => program.to_string_lossy().into_owned(),
+            Err(err) => {
+                tracing::warn!(
+                    container = %self.inner.container_name,
+                    error = %err,
+                    "cannot resolve the container runtime, so the cancelled command cannot be \
+                     reaped; the next call will retry"
+                );
+                return;
+            }
+        };
         let shell = c.shell.clone();
         let name = self.inner.container_name.clone();
         let generated = self.inner.generated_name;
@@ -869,7 +902,7 @@ impl DockerShellTool {
         if !self.inner.generated_name {
             cleanup.disarm();
         }
-        let out = Command::new(&argv[0])
+        let out = Command::new(super::resolve::resolve_program(&argv[0])?)
             .args(&argv[1..])
             .stdin(Stdio::null())
             .kill_on_drop(true)
@@ -921,7 +954,7 @@ impl DockerShellTool {
     ) -> Result<ShellResult, ShellError> {
         let name = generate_container_name();
         let argv = self.stateless_argv(&name, command);
-        let mut cmd = Command::new(&argv[0]);
+        let mut cmd = Command::new(super::resolve::resolve_program(&argv[0])?);
         cmd.args(&argv[1..]);
         let binary = self.inner.config.docker_binary.clone();
         let mut cleanup = ContainerCleanup::new(&binary, &name);
@@ -1034,7 +1067,8 @@ fn is_positive_memory_size(value: &str) -> bool {
 
 /// Run a container-CLI housekeeping command with a time limit.
 async fn docker_quiet(binary: &str, args: &[&str], limit: Duration) -> Result<(), String> {
-    let mut cmd = Command::new(binary);
+    let program = super::resolve::resolve_program(binary).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

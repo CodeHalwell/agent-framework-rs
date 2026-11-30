@@ -1,5 +1,7 @@
 //! Shell discovery: which shell binary runs the commands, and with what flags.
 
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use super::types::ShellError;
@@ -149,8 +151,57 @@ fn platform_default(interactive: bool) -> Result<Vec<String>, ShellError> {
 }
 
 /// Find `name` on `PATH` (with the `PATHEXT` extensions on Windows).
+///
+/// **Entries that are not absolute are skipped.** An empty `PATH` entry
+/// (`/usr/bin::/bin`, or a trailing `:`) means the *current directory* to
+/// the usual POSIX lookup rules, and a relative entry such as `.` or `bin`
+/// is resolved against it too. Honouring those would reintroduce exactly
+/// the current-directory lookup [`resolve_program`] exists to prevent, and
+/// would make its guarantee untrue for anyone whose `PATH` happens to
+/// carry one, so they are ignored rather than searched.
 pub(crate) fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
+    which_on(name, std::env::var_os("PATH").as_deref())
+}
+
+/// [`which`] against an explicit `PATH` value rather than this process's.
+fn which_on(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    which_in(std::env::split_paths(path?), name)
+}
+
+/// The `PATH` a child spawned with the tool's environment `env` will see.
+///
+/// A tool with no configured environment inherits this process's, so the
+/// child sees this process's `PATH`. A tool with one runs with *exactly*
+/// that map (the spawn clears the inherited environment first), so a `PATH`
+/// it sets is the one that counts — and resolving against this process's
+/// instead would either miss a shell that exists only there or, worse,
+/// launch a different binary of the same name. A configured environment
+/// that sets no `PATH` (a `clean_env` one) falls back to this process's:
+/// its entries are filtered to absolute directories like any other, so
+/// that is a strict, current-directory-free lookup rather than whatever the
+/// platform's default search would do. On Windows the key is matched
+/// without regard to case, as the OS does.
+pub(crate) fn effective_path(env: Option<&HashMap<String, String>>) -> Option<OsString> {
+    let configured = env.and_then(|env| {
+        env.get("PATH").or_else(|| {
+            if cfg!(windows) {
+                env.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                    .map(|(_, v)| v)
+            } else {
+                None
+            }
+        })
+    });
+    match configured {
+        Some(path) => Some(OsString::from(path)),
+        None => std::env::var_os("PATH"),
+    }
+}
+
+/// [`which`] over an explicit entry list, so the entry-skipping rule can be
+/// tested without mutating the process's `PATH` or working directory.
+fn which_in(entries: impl IntoIterator<Item = PathBuf>, name: &str) -> Option<PathBuf> {
     let exts: Vec<String> = if cfg!(windows) {
         std::env::var("PATHEXT")
             .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into())
@@ -161,7 +212,13 @@ pub(crate) fn which(name: &str) -> Option<PathBuf> {
     } else {
         vec![String::new()]
     };
-    for dir in std::env::split_paths(&path) {
+    for dir in entries {
+        // `split_paths` yields an empty path for an empty entry, and
+        // `Path::new("").join("sh")` is the cwd-relative `sh`; both are
+        // caught by this one check.
+        if !dir.is_absolute() {
+            continue;
+        }
         for ext in &exts {
             let candidate = dir.join(format!("{name}{ext}"));
             if is_executable(&candidate) {
@@ -183,6 +240,63 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_executable(path: &Path) -> bool {
     path.is_file()
+}
+
+/// Resolve an external program to an absolute path, searching `PATH` only.
+///
+/// A bare name is **never** handed to the OS to resolve at spawn time.
+/// `CreateProcess` on Windows searches the launching application's
+/// directory and the *current directory* before `PATH`, so an executable
+/// dropped into the working directory would run in place of the real one —
+/// and a shell tool's working directory is somewhere a model's own commands
+/// may be able to write. `execvp` on Unix searches `PATH` only, so this
+/// closes a Windows-only hole, but it is resolved the same way everywhere
+/// so the behaviour does not differ by platform.
+///
+/// A value that names a path (anything containing a separator) must be
+/// **fully qualified**: a relative path like `./docker` is interpreted
+/// against the current directory, which is the case being closed, so it is
+/// rejected rather than silently resolved.
+pub(crate) fn resolve_program(configured: &str) -> Result<PathBuf, ShellError> {
+    resolve_program_on(configured, std::env::var_os("PATH").as_deref())
+}
+
+/// [`resolve_program`] against an explicit `PATH` — the child's
+/// [`effective_path`] — rather than this process's. Every rule is the same:
+/// a path must be fully qualified, and only absolute `PATH` entries are
+/// searched.
+pub(crate) fn resolve_program_on(
+    configured: &str,
+    path_var: Option<&OsStr>,
+) -> Result<PathBuf, ShellError> {
+    let name = configured.trim();
+    if name.is_empty() {
+        return Err(ShellError::Config(
+            "the program to run must not be empty".to_string(),
+        ));
+    }
+    let path = Path::new(name);
+    let names_a_path = path.components().count() > 1;
+    if names_a_path {
+        if !path.is_absolute() {
+            return Err(ShellError::Config(format!(
+                "{name:?} must be a fully qualified path: a relative path is resolved against \
+                 the current directory, so it cannot be trusted to name the intended program"
+            )));
+        }
+        if !is_executable(path) {
+            return Err(ShellError::Execution(format!(
+                "{name:?} is not an executable file"
+            )));
+        }
+        return Ok(path.to_path_buf());
+    }
+    which_on(name, path_var).ok_or_else(|| {
+        ShellError::Execution(format!(
+            "{name:?} was not found on PATH (it is resolved on PATH only, never from the \
+             current directory)"
+        ))
+    })
 }
 
 /// Whether `argv[0]` names PowerShell.
@@ -319,5 +433,161 @@ mod tests {
     fn which_finds_sh() {
         assert!(which("sh").is_some());
         assert!(which("definitely-not-a-real-binary-af").is_none());
+    }
+
+    #[test]
+    fn effective_path_is_the_configured_one_when_set_else_the_hosts() {
+        let host = std::env::var_os("PATH");
+        assert_eq!(effective_path(None), host, "no configured environment");
+
+        let mut env = HashMap::new();
+        env.insert("HOME".to_string(), "/tmp".to_string());
+        assert_eq!(
+            effective_path(Some(&env)),
+            host,
+            "a configured environment that sets no PATH falls back to the host's"
+        );
+
+        env.insert("PATH".to_string(), "/opt/custom/bin".to_string());
+        assert_eq!(
+            effective_path(Some(&env)),
+            Some(OsString::from("/opt/custom/bin"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_program_on_searches_only_the_given_path() {
+        // `sh` is on every Unix host PATH, but not on this one.
+        let err = resolve_program_on("sh", Some(OsStr::new("/definitely/not/a/dir"))).unwrap_err();
+        assert!(err.to_string().contains("was not found on PATH"), "{err}");
+        assert!(
+            resolve_program_on("sh", None).is_err(),
+            "no PATH, nothing found"
+        );
+        // A fully qualified path does not consult PATH at all.
+        let sh = resolve_program("sh").unwrap();
+        assert_eq!(resolve_program_on(&sh.to_string_lossy(), None).unwrap(), sh);
+    }
+
+    #[test]
+    fn resolve_program_rejects_an_empty_name() {
+        for name in ["", "   "] {
+            let err = resolve_program(name).unwrap_err();
+            assert!(err.to_string().contains("must not be empty"), "{err}");
+        }
+    }
+
+    /// The property this exists for: a program named by a *relative* path
+    /// is resolved against the current directory, which is somewhere a
+    /// shell tool's own commands may be able to write. It is refused rather
+    /// than resolved.
+    #[test]
+    fn resolve_program_refuses_a_relative_path() {
+        // Each of these is recognised as naming a *path* — a leading `.` is
+        // kept as a `CurDir` component rather than normalized away — so each
+        // is refused for not being fully qualified, not merely missed on
+        // `PATH`. Asserting the specific message is the point: were the
+        // path-detection to regress, these would fall through to the `PATH`
+        // lookup and a laxer assertion would not notice.
+        for name in ["./docker", "../docker", "bin/docker", "a/b/c"] {
+            let err = resolve_program(name).unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("fully qualified"), "{name}: {text}");
+        }
+
+        // A Windows-style relative path is only a path on Windows; on Unix a
+        // backslash is an ordinary filename character, so it is a bare name
+        // there. It must not resolve either way.
+        let err = resolve_program(r".\docker.exe").unwrap_err();
+        let text = err.to_string();
+        if cfg!(windows) {
+            assert!(text.contains("fully qualified"), "{text}");
+        } else {
+            assert!(text.contains("was not found on PATH"), "{text}");
+        }
+    }
+
+    #[test]
+    fn resolve_program_refuses_a_bare_name_that_is_not_on_path() {
+        let err = resolve_program("definitely-not-a-real-binary-af").unwrap_err();
+        assert!(
+            err.to_string().contains("was not found on PATH"),
+            "the error should say PATH is the only place looked: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_program_resolves_a_bare_name_to_an_absolute_path() {
+        let resolved = resolve_program("sh").unwrap();
+        assert!(
+            resolved.is_absolute(),
+            "a bare name must become an absolute path so the OS does not re-resolve it: {resolved:?}"
+        );
+        assert!(is_executable(&resolved));
+    }
+
+    /// An empty `PATH` entry means the current directory, and a relative
+    /// one is resolved against it; neither is searched. Exercised through
+    /// the `which_in` seam so the test neither mutates `PATH` nor changes
+    /// the process working directory — both are process-global, and this
+    /// binary runs its tests in parallel.
+    #[cfg(unix)]
+    #[test]
+    fn which_skips_path_entries_that_depend_on_the_current_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "af_which_entries_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "af-path-entry-probe";
+        let planted = dir.join(name);
+        std::fs::write(&planted, "#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&planted).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&planted, perms).unwrap();
+        }
+
+        // A fully qualified entry finds it.
+        assert_eq!(
+            which_in([dir.clone()], name).as_deref(),
+            Some(planted.as_path())
+        );
+
+        // Every cwd-dependent entry form is skipped, even when it is the
+        // only entry and even alongside the real one.
+        for entry in ["", ".", "..", "relative/bin"] {
+            assert!(
+                which_in([PathBuf::from(entry)], name).is_none(),
+                "a {entry:?} PATH entry must not be searched"
+            );
+        }
+        assert_eq!(
+            which_in([PathBuf::from(""), PathBuf::from("."), dir.clone()], name).as_deref(),
+            Some(planted.as_path()),
+            "skipping an unusable entry must not stop the search"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_program_accepts_a_fully_qualified_executable_and_rejects_a_non_executable() {
+        let sh = resolve_program("sh").unwrap();
+        assert_eq!(
+            resolve_program(&sh.to_string_lossy()).unwrap(),
+            sh,
+            "an absolute path to a real executable is used as given"
+        );
+
+        let err = resolve_program("/etc/hostname").unwrap_err();
+        assert!(err.to_string().contains("not an executable file"), "{err}");
+        let err = resolve_program("/definitely/not/here/docker").unwrap_err();
+        assert!(err.to_string().contains("not an executable file"), "{err}");
     }
 }

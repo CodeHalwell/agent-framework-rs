@@ -286,6 +286,43 @@ async fn missing_shell_is_an_execution_error() {
     assert!(matches!(err, ShellError::Execution(_)), "{err:?}");
 }
 
+/// A shell named by a relative path is resolved against the current
+/// directory — which, for a shell tool, is somewhere the model's own
+/// commands may be able to write. It is refused rather than run.
+#[tokio::test]
+async fn a_relative_shell_path_is_refused_rather_than_resolved() {
+    for mode in [ShellMode::Stateless, ShellMode::Persistent] {
+        let tool = unsafe_builder(mode).shell(["./sh"]).build().unwrap();
+        let err = tool.run("echo hi", None).await.unwrap_err();
+        assert!(
+            matches!(err, ShellError::Config(_)),
+            "{mode:?} should refuse a relative shell path: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("fully qualified"),
+            "{mode:?}: {err}"
+        );
+    }
+}
+
+/// A bare shell name is resolved on `PATH` and nowhere else, and the run
+/// still works: the hardening must not break the ordinary configuration.
+#[tokio::test]
+async fn a_bare_shell_name_still_runs_resolved_from_path() {
+    let tool = stateless().shell(["sh", "-c"]).build().unwrap();
+    let result = tool.run("echo resolved", None).await.unwrap();
+    assert_eq!(result.stdout.trim(), "resolved");
+
+    // ...but one that is not on PATH is reported as such, rather than being
+    // handed to the OS to find somewhere else.
+    let tool = stateless()
+        .shell(["definitely-not-a-real-binary-af", "-c"])
+        .build()
+        .unwrap();
+    let err = tool.run("echo hi", None).await.unwrap_err();
+    assert!(err.to_string().contains("was not found on PATH"), "{err}");
+}
+
 // ---------------------------------------------------------------- policy and audit
 
 #[tokio::test]
@@ -742,4 +779,80 @@ async fn clones_share_the_persistent_shell() {
         "1"
     );
     tool.close().await.unwrap();
+}
+
+/// Write an executable `#!/bin/sh` script called `name` into `dir`.
+fn plant_script(dir: &std::path::Path, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).unwrap();
+}
+
+/// A shell named by bare name is resolved against the `PATH` the *child*
+/// will run with. A tool that configures its own `PATH` spawns with exactly
+/// that environment, so a shell that exists only there must still be found
+/// — in both modes.
+#[tokio::test]
+async fn a_bare_shell_name_resolves_against_the_configured_path() {
+    let dir = TempDir::new("cfg-path");
+    let name = format!("af-cfg-shell-{}", std::process::id());
+    // A real shell under a name that exists nowhere but `dir`.
+    plant_script(dir.path(), &name, r#"exec /bin/sh "$@""#);
+    let path = dir.path().to_string_lossy().into_owned();
+
+    for mode in [ShellMode::Stateless, ShellMode::Persistent] {
+        let tool = unsafe_builder(mode)
+            .shell([name.as_str()])
+            .env("PATH", path.as_str())
+            .build()
+            .unwrap();
+        let result = tool
+            .run("echo via-configured-path", None)
+            .await
+            .unwrap_or_else(|e| panic!("{mode:?}: the configured PATH was not searched: {e}"));
+        assert_eq!(result.stdout.trim(), "via-configured-path", "{mode:?}");
+        tool.close().await.unwrap();
+    }
+}
+
+/// The worse half of the same mistake: when the name exists on *both* the
+/// configured `PATH` and this process's, resolving against the wrong one
+/// silently launches a different binary than the one the child's own lookup
+/// would have run.
+#[tokio::test]
+async fn the_configured_path_wins_over_the_host_path_for_the_same_name() {
+    let dir = TempDir::new("cfg-path-shadow");
+    plant_script(dir.path(), "sh", "echo configured-path-sh");
+    let tool = stateless()
+        .shell(["sh", "-c"])
+        .env("PATH", dir.path().to_string_lossy())
+        .build()
+        .unwrap();
+    let result = tool.run("echo host-path-sh", None).await.unwrap();
+    assert_eq!(
+        result.stdout.trim(),
+        "configured-path-sh",
+        "the host's `sh` ran instead of the one on the configured PATH"
+    );
+}
+
+/// A configured `PATH` gets the same treatment as the host's: an entry that
+/// depends on the working directory is never searched, even when it is the
+/// only one and the working directory holds a matching executable.
+#[tokio::test]
+async fn a_relative_entry_on_the_configured_path_is_not_searched() {
+    let dir = TempDir::new("cfg-path-relative");
+    let name = format!("af-cwd-shell-{}", std::process::id());
+    plant_script(dir.path(), &name, r#"exec /bin/sh "$@""#);
+    let tool = stateless()
+        .shell([name.as_str(), "-c"])
+        .workdir(dir.path())
+        .env("PATH", ".")
+        .build()
+        .unwrap();
+    let err = tool.run("echo hi", None).await.unwrap_err();
+    assert!(err.to_string().contains("was not found on PATH"), "{err}");
 }

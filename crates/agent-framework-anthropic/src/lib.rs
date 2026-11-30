@@ -869,6 +869,16 @@ fn parse_stream_event(
                         .map(str::to_string),
                     ..Default::default()
                 }),
+                // Citations stream one at a time on the open text block.
+                // Carried as an empty-text fragment so `coalesce_text` folds
+                // the annotation onto the text it cites, the same merge that
+                // already lands a `signature_delta` on its thinking block.
+                // Without this every streamed citation was dropped (#9898).
+                "citations_delta" => Content::Text(TextContent {
+                    text: String::new(),
+                    annotations: convert::parse_citations_delta(delta),
+                    ..Default::default()
+                }),
                 "input_json_delta" => {
                     let partial = delta
                         .get("partial_json")
@@ -1431,18 +1441,30 @@ mod tests {
         assert_eq!(args, serde_json::json!({ "q": "rust" }));
     }
 
+    /// A streamed `citations_delta` carries one citation on the open text
+    /// block. Upstream had no case for it, so streamed responses lost every
+    /// citation; #9898 surfaces it as a textless annotation fragment that
+    /// merges onto the text it cites.
     #[tokio::test]
-    async fn stream_citations_delta_is_ignored_like_upstream() {
-        // Upstream's `_process_stream_event`/`_parse_message_contents` has no
-        // case for the `citations_delta` delta type (it only appears inside
-        // `content_block_delta`), so it falls through to a debug-logged
-        // no-op; citations are only ever populated from a full `text` block's
-        // `citations` array (non-streaming, or a hypothetical fully-formed
-        // streamed block). This asserts the streaming path tolerates the
-        // event (no panic, no spurious update) rather than mirroring
-        // citation *population* during streaming, which upstream doesn't do
-        // either.
-        let text = sse_frame(
+    async fn stream_citations_delta_annotates_the_cited_text() {
+        let mut text = String::new();
+        text.push_str(&sse_frame(
+            "content_block_start",
+            &serde_json::json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "text", "text": "" }
+            }),
+        ));
+        text.push_str(&sse_frame(
+            "content_block_delta",
+            &serde_json::json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "text_delta", "text": "example" }
+            }),
+        ));
+        text.push_str(&sse_frame(
             "content_block_delta",
             &serde_json::json!({
                 "type": "content_block_delta",
@@ -1459,12 +1481,27 @@ mod tests {
                     }
                 }
             }),
-        );
+        ));
         let updates = collect_updates(text).await;
-        assert!(
-            updates.is_empty(),
-            "citations_delta should not produce an update, matching upstream"
-        );
+        let resp = ChatResponse::from_updates(updates);
+        let annotations = resp
+            .messages
+            .iter()
+            .flat_map(|m| m.contents.iter())
+            .filter_map(|c| match c {
+                Content::Text(t) => t.annotations.as_ref(),
+                _ => None,
+            })
+            .flatten()
+            .collect::<Vec<_>>();
+        assert_eq!(annotations.len(), 1, "{annotations:?}");
+        let cit = annotations[0];
+        // `char_location` reads `document_title` (#9898), not `title`.
+        assert_eq!(cit.title.as_deref(), Some("Doc"));
+        assert_eq!(cit.snippet.as_deref(), Some("example"));
+        // The annotation merged onto the text it cites rather than standing
+        // alone as an empty fragment.
+        assert_eq!(resp.text(), "example");
     }
 
     #[tokio::test]

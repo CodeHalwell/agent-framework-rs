@@ -481,7 +481,7 @@ impl FunctionTool {
         Self {
             name: name.into(),
             description: description.into(),
-            parameters,
+            parameters: canonicalize_schema(parameters),
             approval_mode: ApprovalMode::NeverRequire,
             func: Arc::new(move |args| Box::pin(func(args))),
             max_invocations: None,
@@ -738,12 +738,131 @@ impl Tool for FunctionTool {
                 self.invocation_count.fetch_add(1, Ordering::SeqCst);
             }
         }
+        // JSON carries `3` and `3.0` identically, so narrow a whole-number
+        // float back to an integer wherever the schema asks for one before
+        // the arguments reach `serde` or a hand-written closure (#9852).
+        let mut arguments = arguments;
+        narrow_integer_arguments(&mut arguments, &self.parameters);
         let result = (self.func)(arguments).await;
         if result.is_err() {
             self.invocation_exception_count
                 .fetch_add(1, Ordering::SeqCst);
         }
         result
+    }
+}
+
+/// Sort every object's keys in a JSON Schema, recursively, leaving array
+/// order alone.
+///
+/// Providers cache a prompt by its exact bytes, so a tool whose parameters
+/// schema serializes differently from one process to the next loses the cache
+/// (upstream #8960). Object key order is insignificant to JSON Schema but not
+/// to that comparison, while array order *is* significant — `required`,
+/// `enum`, `prefixItems` and the `allOf` / `anyOf` / `oneOf` branches all mean
+/// something in the order given — so arrays are recursed into, not reordered.
+///
+/// Why this is needed when `serde_json::Map` is often already sorted: it is a
+/// `BTreeMap` only while nothing in the build enables `serde_json`'s
+/// `preserve_order` feature, and features unify across a whole build graph.
+/// `bson` — reached through `agent-framework-mongodb`'s `mongodb` dependency —
+/// turns it on, so in a workspace build the map is an insertion-ordered
+/// `IndexMap` instead. Either way the order is stable for one binary, so a
+/// cache is not lost *between runs*; what it is not is stable across
+/// dependency sets, which is what canonicalizing here fixes. It also pins the
+/// order of a hand-written schema, where the caller's literal decided it.
+fn canonicalize_schema(schema: Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            // Collected and sorted explicitly rather than relying on the map
+            // type: under `preserve_order` insertion order is what survives,
+            // so the sort has to be the thing that establishes the order.
+            let mut entries: Vec<(String, Value)> = map.into_iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key, canonicalize_schema(value)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(canonicalize_schema).collect()),
+        other => other,
+    }
+}
+
+/// Whether `schema` declares an integer and no *other* numeric type.
+///
+/// A declaration that also permits `number` permits fractions, so nothing is
+/// narrowed to fit a type the schema never exclusively asked for. The
+/// nullable form (`{"type": ["integer", "null"]}`) still narrows.
+fn schema_narrows_to_integer(schema: &Value) -> bool {
+    match schema.get("type") {
+        Some(Value::String(ty)) => ty == "integer",
+        Some(Value::Array(types)) => {
+            let mut integer = false;
+            for ty in types {
+                match ty.as_str() {
+                    Some("integer") => integer = true,
+                    // `number` alongside `integer` permits a fraction.
+                    Some("number") => return false,
+                    _ => {}
+                }
+            }
+            integer
+        }
+        _ => false,
+    }
+}
+
+/// Coerce whole-number floats to integers, in place, where the parameters
+/// schema asks for an integer.
+///
+/// JSON has one number type, so a model that means `3` may send `3.0` for a
+/// parameter declared `"type": "integer"`. `serde` then refuses to
+/// deserialize it into a Rust integer and the whole call fails with an
+/// argument error the model cannot fix by rephrasing; a hand-written tool
+/// that indexes with the value fails the same way. JSON Schema's `integer`
+/// means "a number with no fractional part", so `3.0` is valid and the tool
+/// should receive `3` (upstream #9852, fixing #9843).
+///
+/// Like upstream's, this is one pass over the top-level properties: members
+/// of a nested object are left exactly as sent.
+fn narrow_integer_arguments(arguments: &mut Value, parameters: &Value) {
+    let Some(properties) = parameters.get("properties").and_then(Value::as_object) else {
+        return;
+    };
+    let Some(args) = arguments.as_object_mut() else {
+        return;
+    };
+    for (name, schema) in properties {
+        let Some(value) = args.get_mut(name) else {
+            continue;
+        };
+        // Only a value actually stored as a float is a candidate: an integer
+        // already on the wire needs nothing, and `as_f64` would accept it.
+        if !value.is_f64() {
+            continue;
+        }
+        let Some(number) = value.as_f64() else {
+            continue;
+        };
+        if number.fract() != 0.0 || !schema_narrows_to_integer(schema) {
+            continue;
+        }
+        // A float outside the integer range cannot be narrowed without
+        // changing the value, so it is left for `serde` to reject.
+        // `u64::MAX as f64` rounds *up* to 2^64, which `as u64` would then
+        // saturate to 2^64 - 1, so the upper bound is exclusive. `i64::MIN`
+        // is exactly representable, so its bound can be inclusive.
+        let narrowed = if number >= 0.0 && number < u64::MAX as f64 {
+            serde_json::Number::from(number as u64)
+        } else if number >= i64::MIN as f64 && number <= i64::MAX as f64 {
+            serde_json::Number::from(number as i64)
+        } else {
+            continue;
+        };
+        *value = Value::Number(narrowed);
     }
 }
 
@@ -853,7 +972,9 @@ fn typed_parameters_schema<Args: schemars::JsonSchema>() -> Value {
         map.remove("$schema");
         map.remove("title");
     }
-    value
+    // Canonical key order, so the schema a provider caches the prompt by does
+    // not depend on the build's dependency set. See `canonicalize_schema`.
+    canonicalize_schema(value)
 }
 
 /// Configuration for the automatic function-invocation loop.
@@ -973,6 +1094,208 @@ impl FunctionInvocationConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // region: canonical schema key order (upstream #8960)
+
+    #[test]
+    fn a_schema_has_its_object_keys_sorted_recursively() {
+        let tool = FunctionTool::new(
+            "t",
+            "d",
+            serde_json::json!({
+                "type": "object",
+                "required": ["zebra", "apple"],
+                "properties": {
+                    "zebra": { "type": "string", "description": "z" },
+                    "apple": { "minimum": 1, "type": "integer" },
+                },
+            }),
+            |_: Value| async move { Ok(serde_json::json!(null)) },
+        );
+        let schema = tool.parameters_schema();
+        let keys: Vec<&String> = schema.as_object().unwrap().keys().collect();
+        assert_eq!(keys, vec!["properties", "required", "type"]);
+        let properties = schema["properties"].as_object().unwrap();
+        assert_eq!(
+            properties.keys().collect::<Vec<_>>(),
+            vec!["apple", "zebra"]
+        );
+        // Nested objects too.
+        assert_eq!(
+            properties["apple"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["minimum", "type"]
+        );
+        // An array's order is significant and must survive untouched.
+        assert_eq!(schema["required"], serde_json::json!(["zebra", "apple"]));
+    }
+
+    #[test]
+    fn canonicalizing_recurses_into_arrays_without_reordering_them() {
+        let canonical = canonicalize_schema(serde_json::json!({
+            "anyOf": [
+                { "type": "string", "const": "b" },
+                { "type": "integer", "const": "a" },
+            ],
+        }));
+        let branches = canonical["anyOf"].as_array().unwrap();
+        // Branch order preserved...
+        assert_eq!(branches[0]["type"], serde_json::json!("string"));
+        assert_eq!(branches[1]["type"], serde_json::json!("integer"));
+        // ...and each branch's own keys sorted.
+        assert_eq!(
+            branches[0].as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["const", "type"]
+        );
+    }
+
+    /// A derived schema is canonical too, so the bytes a provider caches the
+    /// prompt by do not depend on the struct's field declaration order.
+    #[test]
+    fn a_derived_schema_is_canonical() {
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        #[allow(dead_code)]
+        struct Unsorted {
+            zebra: String,
+            apple: String,
+        }
+        let schema = typed_parameters_schema::<Unsorted>();
+        assert_eq!(
+            schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["apple", "zebra"]
+        );
+    }
+
+    // endregion
+
+    // region: whole-number floats for integer parameters (upstream #9852)
+
+    #[test]
+    fn a_float_at_the_u64_boundary_is_not_narrowed_to_a_different_value() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"n": {"type": "integer"}}
+        });
+        // 2^64 is a whole number, but no u64 holds it: narrowing would
+        // saturate it to 2^64 - 1. It must reach the tool unchanged instead.
+        let two_pow_64 = 18_446_744_073_709_551_616.0_f64;
+        let mut args = serde_json::json!({"n": two_pow_64});
+        narrow_integer_arguments(&mut args, &schema);
+        assert!(args["n"].is_f64(), "{args}");
+        assert_eq!(args["n"].as_f64(), Some(two_pow_64));
+
+        // The largest whole float below it still narrows, exactly.
+        let below = 18_446_744_073_709_549_568.0_f64; // 2^64 - 2048
+        let mut args = serde_json::json!({"n": below});
+        narrow_integer_arguments(&mut args, &schema);
+        assert_eq!(args["n"].as_u64(), Some(18_446_744_073_709_549_568));
+
+        // And the negative bound is exact.
+        let mut args = serde_json::json!({"n": i64::MIN as f64});
+        narrow_integer_arguments(&mut args, &schema);
+        assert_eq!(args["n"].as_i64(), Some(i64::MIN));
+    }
+
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct CountArgs {
+        count: u32,
+        #[serde(default)]
+        offset: Option<i64>,
+    }
+
+    /// A model that means `3` may send `3.0`; JSON Schema's `integer` accepts
+    /// it, so the typed tool must too rather than failing the call.
+    #[tokio::test]
+    async fn a_whole_number_float_satisfies_an_integer_parameter() {
+        let tool = FunctionTool::typed("count", "counts", |args: CountArgs| async move {
+            Ok(serde_json::json!({ "count": args.count, "offset": args.offset }))
+        });
+        let out = tool
+            .invoke(serde_json::json!({ "count": 3.0, "offset": -2.0 }))
+            .await
+            .expect("a whole-number float must satisfy an integer parameter");
+        assert_eq!(out, serde_json::json!({ "count": 3, "offset": -2 }));
+    }
+
+    #[tokio::test]
+    async fn a_fractional_value_is_still_rejected_for_an_integer_parameter() {
+        let tool = FunctionTool::typed("count", "counts", |args: CountArgs| async move {
+            Ok(serde_json::json!(args.count))
+        });
+        assert!(tool
+            .invoke(serde_json::json!({ "count": 3.5 }))
+            .await
+            .is_err());
+    }
+
+    /// The narrowing is schema-driven, so a hand-written schema gets it too —
+    /// the closure there parses the raw JSON itself.
+    #[tokio::test]
+    async fn a_hand_written_integer_schema_also_narrows() {
+        let tool = FunctionTool::new(
+            "page",
+            "pages",
+            serde_json::json!({
+                "type": "object",
+                "properties": { "page": { "type": "integer" } },
+                "required": ["page"],
+            }),
+            |args: Value| async move {
+                let page: u64 = serde_json::from_value(args["page"].clone())
+                    .map_err(|e| Error::tool(e.to_string()))?;
+                Ok(serde_json::json!(page))
+            },
+        );
+        let out = tool
+            .invoke(serde_json::json!({ "page": 7.0 }))
+            .await
+            .unwrap();
+        assert_eq!(out, serde_json::json!(7));
+    }
+
+    #[test]
+    fn a_schema_allowing_number_keeps_the_float() {
+        // `number` alongside `integer` permits a fraction, so the value's own
+        // type is the answer and nothing is narrowed.
+        let parameters = serde_json::json!({
+            "type": "object",
+            "properties": { "size": { "type": ["integer", "number"] } },
+        });
+        let mut arguments = serde_json::json!({ "size": 4.0 });
+        narrow_integer_arguments(&mut arguments, &parameters);
+        assert!(arguments["size"].is_f64(), "{arguments}");
+    }
+
+    #[test]
+    fn a_nullable_integer_schema_narrows() {
+        let parameters = serde_json::json!({
+            "type": "object",
+            "properties": { "n": { "type": ["integer", "null"] } },
+        });
+        let mut arguments = serde_json::json!({ "n": 5.0 });
+        narrow_integer_arguments(&mut arguments, &parameters);
+        assert_eq!(arguments["n"], serde_json::json!(5));
+    }
+
+    #[test]
+    fn a_string_parameter_is_untouched() {
+        let parameters = serde_json::json!({
+            "type": "object",
+            "properties": { "s": { "type": "string" } },
+        });
+        let mut arguments = serde_json::json!({ "s": "3.0" });
+        narrow_integer_arguments(&mut arguments, &parameters);
+        assert_eq!(arguments["s"], serde_json::json!("3.0"));
+    }
+
+    // endregion
 
     // region: typed() schema derivation
 

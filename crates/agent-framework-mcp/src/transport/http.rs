@@ -323,16 +323,15 @@ impl McpTransport for McpStreamableHttpTransport {
             .to_string();
 
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_error_text(resp).await;
             return Err(Error::service(format!("MCP HTTP {status}: {text}")));
         }
 
         if content_type.contains("text/event-stream") {
             self.read_sse_for_id(resp, id).await
         } else {
-            let value: Value = resp
-                .json()
-                .await
+            let body = read_body_bounded(resp, DEFAULT_MAX_TOTAL_BYTES).await?;
+            let value: Value = serde_json::from_slice(&body)
                 .map_err(|e| Error::service(format!("invalid MCP JSON response: {e}")))?;
             extract_json_response(&value, id)
         }
@@ -344,7 +343,7 @@ impl McpTransport for McpStreamableHttpTransport {
         self.capture_session_id(&resp).await;
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_error_text(resp).await;
             return Err(Error::service(format!("MCP HTTP {status}: {text}")));
         }
         Ok(())
@@ -531,6 +530,52 @@ const DEFAULT_MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
 /// Default cap on the total decoded bytes for one response body, so a
 /// long-lived / adversarial stream cannot exhaust memory.
 const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// Cap on an *error* body, which only ever becomes part of an error
+/// message. Small on purpose: a failing server has no call on this client's
+/// memory, and a diagnostic does not need megabytes.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Read a response body's bytes, refusing to buffer more than `max_bytes`.
+///
+/// `Response::text()` and `Response::json()` buffer the whole body with no
+/// limit, so a server (or a redirect target) answering with an endless or
+/// enormous body makes this client allocate until it dies. The SSE path on
+/// this same transport has always been bounded; this gives the
+/// `application/json` and error paths the same guarantee.
+///
+/// `Content-Length` is deliberately *not* trusted as the check: it is
+/// absent under `Transfer-Encoding: chunked` and can disagree with what is
+/// actually sent. The cap is enforced against the bytes as they arrive.
+///
+/// The body stays **bytes**: decoding is the caller's choice. A JSON-RPC
+/// body is parsed with `serde_json::from_slice`, which rejects invalid
+/// UTF-8 as `Response::json()` did; decoding it lossily first would turn a
+/// malformed byte inside a string into U+FFFD and hand the tool an altered
+/// result instead of an error. Only error text, which is diagnostic, is
+/// decoded lossily.
+async fn read_body_bounded(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut stream = resp.bytes_stream();
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| Error::service(format!("MCP HTTP body read error: {e}")))?;
+        if out.len() + chunk.len() > max_bytes {
+            return Err(Error::service(format!(
+                "MCP HTTP response body exceeded {max_bytes} bytes"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// A bounded error body, decoded lossily: it only ever becomes part of an
+/// error message.
+async fn read_error_text(resp: reqwest::Response) -> String {
+    read_body_bounded(resp, MAX_ERROR_BODY_BYTES)
+        .await
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default()
+}
 
 /// An incremental `text/event-stream` decoder.
 ///

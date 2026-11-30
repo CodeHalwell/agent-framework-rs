@@ -1089,21 +1089,32 @@ fn tool_use_id(block: &Value) -> String {
 ///   upstream unconditionally appends `cit` after the `match` regardless of
 ///   which arm (or the fallback `case _`) ran (~667-669).
 ///
-/// `title` note: upstream's `page_location` and `content_block_location`
-/// cases read `citation.document_title`, but `char_location` reads
-/// `citation.title` (~622) -- and per the `anthropic` Python SDK's
-/// `BetaCitationCharLocation` model, `char_location` citations have *no*
-/// `title` field, only `document_title` (identical to its two siblings).
-/// This looks like an upstream copy/paste bug (`char_location`'s branch
-/// resembles `web_search_result_location`/`search_result_location`, which
-/// legitimately use `.title`) rather than intentional behavior, since the
-/// real API never sends a `title` key on a `char_location` citation. It is
-/// mirrored here literally (`char_location` reads wire key `"title"`, which
-/// in practice is always absent) rather than "corrected" to `document_title`,
-/// per this task's mandate to match upstream's exact behavior; flagged in
-/// the implementation report.
+/// `title` note: this port previously mirrored upstream's `char_location`
+/// branch reading `citation.title`, flagging it as a likely copy/paste bug --
+/// per the `anthropic` SDK's `BetaCitationCharLocation` model a
+/// `char_location` citation has no `title` field at all, only
+/// `document_title`, so the key read was always absent and every
+/// `char_location` citation lost its title. Upstream has since fixed it the
+/// same way (#9898), so `char_location` now reads `document_title` like its
+/// two siblings.
 pub(crate) fn parse_citations(block: &Value) -> Option<Vec<Annotation>> {
     let citations = block.get("citations").and_then(Value::as_array)?;
+    parse_citation_list(citations)
+}
+
+/// The single `citation` object carried by a streamed `citations_delta`.
+///
+/// Streaming delivers each citation as its own delta on the open text block
+/// rather than as the finished block's `citations` array, so without this the
+/// whole annotation set was dropped from every streamed response (upstream
+/// #9898).
+pub(crate) fn parse_citations_delta(delta: &Value) -> Option<Vec<Annotation>> {
+    let citation = delta.get("citation")?;
+    parse_citation_list(std::slice::from_ref(citation))
+}
+
+/// Shared body of [`parse_citations`] and [`parse_citations_delta`].
+fn parse_citation_list(citations: &[Value]) -> Option<Vec<Annotation>> {
     if citations.is_empty() {
         return None;
     }
@@ -1132,9 +1143,9 @@ pub(crate) fn parse_citations(block: &Value) -> Option<Vec<Annotation>> {
         };
         match citation.get("type").and_then(Value::as_str) {
             Some("char_location") => {
-                // See doc comment: upstream reads `citation.title` here, not
-                // `citation.document_title` (likely a bug), mirrored as-is.
-                cit.title = str_field("title");
+                // `document_title`, not `title`: a `char_location` citation
+                // carries no `title` key (upstream #9898).
+                cit.title = str_field("document_title");
                 cit.snippet = str_field("cited_text");
                 cit.file_id = truthy_str("file_id");
                 cit.annotated_regions = Some(vec![TextSpanRegion {
@@ -2868,11 +2879,10 @@ mod tests {
         let annotations = parse_citations(&block).unwrap();
         assert_eq!(annotations.len(), 1);
         let cit = &annotations[0];
-        // Mirrors upstream's `char_location` branch, which reads
-        // `citation.title` rather than `citation.document_title` -- absent
-        // on the real wire payload, so `title` ends up `None` here too. See
-        // `parse_citations`'s doc comment for the upstream-bug analysis.
-        assert_eq!(cit.title, None);
+        // `document_title`, like `page_location` and
+        // `content_block_location`: a `char_location` citation carries no
+        // `title` key, so reading one lost every title (upstream #9898).
+        assert_eq!(cit.title.as_deref(), Some("Example Document"));
         assert_eq!(cit.snippet.as_deref(), Some("The grass is green."));
         assert_eq!(
             cit.annotated_regions,
@@ -2881,6 +2891,35 @@ mod tests {
                 end_index: Some(20)
             }])
         );
+    }
+
+    #[test]
+    fn parse_citations_delta_reads_the_single_citation() {
+        // Streaming delivers one citation per delta, under `citation`,
+        // instead of a finished block's `citations` array (#9898).
+        let delta = json!({
+            "type": "citations_delta",
+            "citation": {
+                "type": "char_location",
+                "cited_text": "The grass is green.",
+                "document_index": 0,
+                "document_title": "Example Document",
+                "start_char_index": 0,
+                "end_char_index": 20,
+            }
+        });
+        let annotations = parse_citations_delta(&delta).unwrap();
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].title.as_deref(), Some("Example Document"));
+        assert_eq!(
+            annotations[0].snippet.as_deref(),
+            Some("The grass is green.")
+        );
+    }
+
+    #[test]
+    fn parse_citations_delta_without_a_citation_is_none() {
+        assert!(parse_citations_delta(&json!({ "type": "citations_delta" })).is_none());
     }
 
     #[test]
