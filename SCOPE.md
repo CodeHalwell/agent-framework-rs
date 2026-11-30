@@ -178,3 +178,15 @@ from the roadmap, not from this file.
   sibling requests. Both land on upstream's `WorkflowExecutor`; this
   runner's superstep and request-info bookkeeping differs enough that
   neither maps mechanically.
+- **The session-based GitHub Copilot agent** (`GitHubCopilotAgent`).
+  Upstream has two Copilot surfaces. This port implements the chat client —
+  `agent-framework-github-copilot`'s `GitHubCopilotChatClient`, which speaks
+  Copilot's OpenAI-compatible `/chat/completions` endpoint. The other is an
+  agent built on Copilot's **session** protocol (session events,
+  `ASSISTANT_USAGE` accounting, URL-session approvals, file hooks,
+  provider-specific function middleware): a second client protocol, not a
+  deeper version of the first. Upstream's fixes to it (#10088, #9773,
+  #10090, #10149, #10121) therefore have nowhere to land here, and drift
+  passes should cite this entry rather than queue them. First identified by
+  the unmerged 2026-11-09 pass; recorded here as open rather than excluded,
+  since ruling a surface out permanently is the maintainer's call.
