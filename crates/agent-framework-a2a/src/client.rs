@@ -51,11 +51,13 @@ pub struct A2AClient {
     /// Checks applied to endpoint URLs that come from an agent card (see
     /// [`Self::allow_insecure_http`] / [`Self::with_allowed_hosts`]).
     card_policy: CardUrlPolicy,
-    /// Whether `rpc_url` came from a card handed to [`Self::from_card`]. Such
-    /// a URL is re-checked on every request rather than at construction, so
-    /// the policy builders work in any order after `from_card` (and
-    /// `from_card` stays infallible).
-    rpc_url_from_card: bool,
+    /// Whether `rpc_url` came from an agent card — one handed to
+    /// [`Self::from_card`], or one adopted by [`Self::get_agent_card`]. Such
+    /// a URL is re-checked against the current policy on every request, so
+    /// the policy builders work in any order: a stricter policy applied
+    /// after discovery still governs where credentials go, and `from_card`
+    /// stays infallible.
+    rpc_url_from_card: std::sync::atomic::AtomicBool,
 }
 
 impl A2AClient {
@@ -76,7 +78,7 @@ impl A2AClient {
             headers: HeaderMap::new(),
             card: RwLock::new(None),
             card_policy: CardUrlPolicy::default(),
-            rpc_url_from_card: false,
+            rpc_url_from_card: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -99,7 +101,7 @@ impl A2AClient {
             headers: HeaderMap::new(),
             card: RwLock::new(Some(card)),
             card_policy: CardUrlPolicy::default(),
-            rpc_url_from_card: true,
+            rpc_url_from_card: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
@@ -246,6 +248,8 @@ impl A2AClient {
         // a later call re-checks after the policy is fixed.
         self.card_policy.check(&card.url)?;
         *self.rpc_url.write().await = card.url.clone();
+        self.rpc_url_from_card
+            .store(true, std::sync::atomic::Ordering::Release);
         if card.supports_authenticated_extended_card {
             match self
                 .get_extended_card()
@@ -425,12 +429,15 @@ impl A2AClient {
     }
 
     /// The endpoint to POST to, re-checked against the card URL policy when
-    /// it came from a card given to [`Self::from_card`]. (A discovered card's
-    /// URL was checked before it was adopted; a constructor URL is the
-    /// caller's own and is not checked.)
+    /// it came from a card (given to [`Self::from_card`] or adopted by
+    /// discovery), since the policy may have been tightened since. A
+    /// constructor URL is the caller's own and is not checked.
     async fn request_url(&self) -> Result<String> {
         let url = self.rpc_url().await;
-        if self.rpc_url_from_card {
+        if self
+            .rpc_url_from_card
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             self.card_policy.check(&url)?;
         }
         Ok(url)

@@ -660,3 +660,35 @@ async fn redirects_are_not_followed() {
     assert!(err.to_string().contains("302"), "{err}");
     server.join().expect("loopback server thread panicked");
 }
+
+/// A policy tightened after discovery still governs the discovered
+/// endpoint: requests to it are refused before credentials are sent.
+#[tokio::test]
+async fn a_policy_applied_after_discovery_rechecks_the_discovered_endpoint() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener local addr");
+    let server = serve_card_once(
+        listener,
+        json!({ "name": "Agent", "url": "https://other.example.com/rpc" }),
+    );
+
+    // No allowlist yet, so discovery adopts the card's endpoint.
+    let client = A2AClient::from_url(format!("http://{addr}/rpc"));
+    client.get_agent_card().await.expect("card adopted");
+    server.join().expect("server thread panicked");
+    assert_eq!(client.rpc_url().await, "https://other.example.com/rpc");
+
+    let client = client
+        .with_allowed_hosts(["agent.example.com"])
+        .expect("valid allowlist")
+        .with_bearer_token("secret-token")
+        .expect("valid token");
+    let err = client
+        .get_extended_card()
+        .await
+        .expect_err("the discovered host is no longer allowed");
+    assert!(
+        matches!(err, agent_framework_core::error::Error::Configuration(_)),
+        "refused by policy before any request, got {err:?}"
+    );
+}

@@ -186,23 +186,40 @@ fn contract(input_schema: Value, argument_name: &str) -> Result<InputContract> {
         // the wrapper. Giving the input schema its own `$id` makes it an
         // embedded resource, so its references keep resolving against itself
         // (JSON Schema's own mechanism for this, not a rewrite of `$ref`s).
-        // A schema that already names itself keeps its `$id`, and one with no
-        // `$ref` at all is left exactly as upstream advertises it.
+        // A schema that already names itself keeps its identifier, and one
+        // with no `$ref` at all is left exactly as upstream advertises it.
+        //
+        // The validator picks its dialect from the root `$schema`, so the
+        // input schema's declaration moves up to the wrapper rather than
+        // being dropped: a draft-04 `exclusiveMinimum: true` must not be read
+        // under a newer draft. The wrapper itself only uses `type`,
+        // `properties`, `required` and `additionalProperties`, which mean the
+        // same in every draft from 4 on. Draft 4 (and 3) spell the
+        // identifier `id`.
         let has_refs = contains_ref(&inner);
+        let mut dialect = None;
         if let Some(object) = inner.as_object_mut() {
-            object.remove("$schema");
+            dialect = object.remove("$schema");
             if has_refs {
+                let id_key = match dialect.as_ref().and_then(Value::as_str) {
+                    Some(uri) if uri.contains("draft-04") || uri.contains("draft-03") => "id",
+                    _ => "$id",
+                };
                 object
-                    .entry("$id")
+                    .entry(id_key)
                     .or_insert_with(|| Value::String(EMBEDDED_INPUT_SCHEMA_ID.to_string()));
             }
         }
-        json!({
+        let mut wrapper = json!({
             "type": "object",
             "properties": { argument_name: inner },
             "required": [argument_name],
             "additionalProperties": false,
-        })
+        });
+        if let Some(dialect) = dialect {
+            wrapper["$schema"] = dialect;
+        }
+        wrapper
     } else {
         input_schema
     };

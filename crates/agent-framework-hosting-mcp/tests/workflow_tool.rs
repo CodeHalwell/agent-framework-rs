@@ -519,3 +519,43 @@ async fn wrapping_keeps_root_references_pointing_at_the_input_schema() {
     );
     assert_eq!(err.code, error_codes::INVALID_PARAMS);
 }
+
+/// A wrapped schema keeps the dialect it declares: draft 4's boolean
+/// `exclusiveMinimum` is valid there and invalid in later drafts.
+#[tokio::test]
+async fn wrapping_keeps_the_input_schemas_dialect() {
+    let workflow = single("half", None, |value, ctx| {
+        Box::pin(async move {
+            ctx.yield_output(value.as_f64().unwrap_or_default() / 2.0)
+                .await
+        })
+    })
+    .build()
+    .unwrap();
+    let tool = WorkflowMcpTool::builder(workflow)
+        .input_schema(json!({
+            "$schema": "http://json-schema.org/draft-04/schema#",
+            "type": "number",
+            "minimum": 0,
+            "exclusiveMinimum": true,
+        }))
+        .build()
+        .expect("a valid draft-04 schema builds");
+    let definition = tool.tool().await.unwrap();
+    assert_eq!(
+        definition.input_schema["$schema"],
+        "http://json-schema.org/draft-04/schema#"
+    );
+
+    let ok = tool
+        .call_tool("workflow", Some(&args(json!({"input": 4}))))
+        .await
+        .unwrap();
+    assert!(!ok.is_error);
+    // Draft 4 semantics: the minimum itself is excluded.
+    let err = protocol_error(
+        tool.call_tool("workflow", Some(&args(json!({"input": 0}))))
+            .await,
+    );
+    assert_eq!(err.code, error_codes::INVALID_PARAMS);
+}
