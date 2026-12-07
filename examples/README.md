@@ -181,6 +181,7 @@ AG-UI surfaces, all nestable into one app.
 | `a2a_server` | `A2ARouter`: agent card + JSON-RPC `message/send` / `tasks/get` / `tasks/cancel` | offline (canned fallback; `OPENAI_API_KEY` optional) |
 | `streaming_sse` | Real token streaming end to end: canned streaming agent + in-process SSE client | offline (self-terminating) |
 | `hosting_security` | `HostingSecurity`: bearer-token auth and the anti-DNS-rebinding `Host` allowlist | offline (self-terminating) |
+| `hosting_mcp_agent` | `AgentMcpTool`: an agent exposed as an MCP tool from an app-owned JSON-RPC endpoint, called by the MCP HTTP client | offline (self-terminating) |
 
 ## Memory (`memory/`)
 

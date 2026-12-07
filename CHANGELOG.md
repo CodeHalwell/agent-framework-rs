@@ -7,6 +7,72 @@ may break APIs).
 
 ## [Unreleased]
 
+Upstream drift from `f8ade3e9` to `619153ce` (2026-12-07), three weeks and
+145 commits, read from `microsoft/agent-framework` directly. Recorded in
+[`docs/drift/2026-12-07-619153ce.md`](docs/drift/2026-12-07-619153ce.md),
+with the Azure SDK for Rust re-check in
+[`docs/azure-rust-sdk.md`](docs/azure-rust-sdk.md).
+
+### Added
+
+- **`agent-framework-hosting-mcp`**: serve an agent or a workflow as an MCP
+  tool (upstream `hosting-mcp`), the inverse of `agent-framework-mcp`.
+  `AgentMcpTool` and `WorkflowMcpTool` generate the tool definition,
+  validate arguments against it before running (`INVALID_PARAMS` naming the
+  path, never the value), scope sessions per caller with `session_owner`,
+  return a generic `is_error` result for any failure, and refuse results
+  that pause for input. `mcp_to_run` / `mcp_from_run` convert both ways.
+  Umbrella feature `hosting-mcp`; example `hosting_mcp_agent`.
+- **`agent-framework-cohere`**: Cohere multimodal embeddings (upstream
+  #10493), for the Cohere API (`CohereEmbeddingClient`) and Cohere models
+  in Microsoft Foundry by key or Entra token
+  (`CohereFoundryEmbeddingClient`). Text, image and combined inputs,
+  batched at 96. Umbrella feature `cohere`; example `cohere_embeddings`.
+- `Executor::supports_concurrent_shared_execution` (upstream #10406).
+- `A2AClient::allow_insecure_http`, `A2AClient::with_allowed_hosts`,
+  `A2ARouter::with_task_store`, `foundry::models_openai_base_url`.
+- `agent-framework-mcp`: `Serialize` for `ToolDescriptor` and
+  `ListToolsResult`, `CallToolResult::to_wire_json`, `error_codes`,
+  `RpcError::new`, and `std::error::Error` for `RpcError`.
+
+### Security
+
+- **A2A client: credentials no longer follow a fetched agent card
+  anywhere** (upstream #10477). A URL taken from a card must be absolute
+  `https`, and on an allowed host if `with_allowed_hosts` is set, before
+  configured auth headers are sent to it; HTTP clients no longer follow
+  redirects.
+- **A2A hosting is message-only by default** (upstream #10454). The task
+  store it used for every request has no owner dimension, so any caller
+  holding a task id could read the conversation. Task mode is opt-in.
+- **DevUI cannot be framed** (upstream #10404): `X-Frame-Options: DENY` and
+  `frame-ancestors 'none'` on every DevUI response, rejections included.
+- **No error detail to remote callers** (upstream #10432's principle): A2A
+  hosting and the OpenAI-compatible Chat Completions route returned the
+  agent's error text, which can include endpoints and key fragments; both
+  now return a generic message and log detail server-side. The A2A client
+  logs unparseable remote SSE payloads at `trace`, not `warn`.
+- **Workflows: a second run can no longer reset an executor the first is
+  still using.** A workflow with an executor that declares itself unsafe to
+  share admits one live run at a time.
+
+### Changed
+
+- **BREAKING — Foundry embeddings use `POST {base}/openai/v1/embeddings`**
+  on both endpoints (upstream #10493, which removed `azure-ai-inference`):
+  no `api-version`, no `extra-parameters` header, Bearer key auth,
+  `input_type` and `extra_parameters` as top-level fields. Image inputs are
+  refused (use `CohereFoundryEmbeddingClient`). `new` and `with_credential`
+  return `Result` (serverless endpoints are refused);
+  `with_api_version`, `with_image_model`, `DEFAULT_API_VERSION` and
+  `FOUNDRY_IMAGE_EMBEDDING_MODEL_ENV` are removed.
+- **BREAKING — A2A**: agent cards with an `http` URL need
+  `allow_insecure_http(true)`; A2A hosting returns messages unless
+  `with_task_store()` is set; replies from a remote agent always surface as
+  the assistant role.
+- `LocalShellToolBuilder::confine_workdir` is deprecated in favour of
+  `disable_workdir_reset_on_each_call` (flag inverted; upstream #10487).
+
 ## [0.16.0] — 2026-11-30
 
 Upstream drift from two windows: the one ending at `f8ade3e9` (2026-11-17),

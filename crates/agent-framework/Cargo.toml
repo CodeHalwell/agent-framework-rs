@@ -33,6 +33,8 @@ a2a = ["dep:agent-framework-a2a"]
 hosting = ["dep:agent-framework-hosting"]
 # `AgUiChatClient`: a chat client for a remote AG-UI server. Implies `hosting`.
 agui-client = ["hosting", "agent-framework-hosting/agui-client"]
+# Expose agents and workflows as MCP tools from an app-owned MCP server.
+hosting-mcp = ["dep:agent-framework-hosting-mcp"]
 redis = ["dep:agent-framework-redis"]
 mem0 = ["dep:agent-framework-mem0"]
 foundry = ["dep:agent-framework-foundry"]
@@ -106,6 +108,7 @@ experimental-session-store = [
     "agent-framework-core/experimental-session-store",
     "agent-framework-azure?/session-store",
     "agent-framework-foundry-hosting?/session-store",
+    "agent-framework-hosting-mcp?/session-store",
 ]
 experimental-declarative-agents = [
     "dep:agent-framework-declarative",
@@ -145,6 +148,7 @@ full = [
     "a2a",
     "hosting",
     "agui-client",
+    "hosting-mcp",
     "redis",
     "mem0",
     "foundry",
@@ -173,6 +177,7 @@ agent-framework-mcp = { workspace = true, optional = true }
 agent-framework-a2a = { workspace = true, optional = true }
 agent-framework-declarative = { workspace = true, optional = true }
 agent-framework-hosting = { workspace = true, optional = true }
+agent-framework-hosting-mcp = { workspace = true, optional = true }
 agent-framework-redis = { workspace = true, optional = true }
 agent-framework-mem0 = { workspace = true, optional = true }
 agent-framework-foundry = { workspace = true, optional = true }

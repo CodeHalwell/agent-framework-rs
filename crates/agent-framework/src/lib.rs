@@ -24,6 +24,7 @@
 //! | `experimental-declarative-agents` | [`agent_framework_declarative`] — YAML/JSON agents & workflows (experimental) | no |
 //! | `hosting` | [`agent_framework_hosting`] — serve agents over HTTP (DevUI-style, A2A, AG-UI, OpenAI-compatible) | no |
 //! | `agui-client` | `agent_framework_hosting::agui::AgUiChatClient` — a chat client for remote AG-UI servers (implies `hosting`) | no |
+//! | `hosting-mcp` | [`agent_framework_hosting_mcp`] — expose agents and workflows as MCP tools from an app-owned MCP server | no |
 //! | `redis` | [`agent_framework_redis`] — Redis chat-message store & context provider | no |
 //! | `mem0` | [`agent_framework_mem0`] — Mem0 long-term memory provider | no |
 //! | `foundry` | [`agent_framework_foundry`] — Azure AI Foundry Responses API chat client + Prompt Agents | no |
@@ -127,6 +128,10 @@ pub use agent_framework_declarative as declarative;
 /// HTTP hosting: DevUI-style, A2A, and OpenAI-compatible serving (enable the `hosting` feature).
 #[cfg(feature = "hosting")]
 pub use agent_framework_hosting as hosting;
+
+/// Agents and workflows exposed as MCP tools (enable the `hosting-mcp` feature).
+#[cfg(feature = "hosting-mcp")]
+pub use agent_framework_hosting_mcp as hosting_mcp;
 
 /// Redis-backed chat-message store and context provider (enable the `redis` feature).
 #[cfg(feature = "redis")]
