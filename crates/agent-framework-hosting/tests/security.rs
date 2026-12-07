@@ -503,3 +503,62 @@ async fn another_scheme_or_a_wrong_token_is_still_refused() {
         "a token with the right prefix is not the right token"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Anti-framing headers (upstream #10404)
+// ---------------------------------------------------------------------------
+
+/// Send `request` and assert the response carries both anti-framing headers,
+/// returning its status.
+async fn assert_anti_framing(app: Router, request: Request<Body>) -> StatusCode {
+    let res = app.oneshot(request).await.expect("router responds");
+    assert_eq!(
+        res.headers()
+            .get(header::X_FRAME_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY"),
+        "X-Frame-Options on {}",
+        res.status()
+    );
+    let csp: Vec<_> = res
+        .headers()
+        .get_all(header::CONTENT_SECURITY_POLICY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert_eq!(
+        csp,
+        vec!["frame-ancestors 'none'"],
+        "CSP on {}",
+        res.status()
+    );
+    res.status()
+}
+
+#[tokio::test]
+async fn the_ui_page_carries_anti_framing_headers() {
+    for uri in ["/", "/ui"] {
+        let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let status = assert_anti_framing(host().into_router(), request).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn a_host_guard_rejection_carries_anti_framing_headers() {
+    let request = Request::builder()
+        .uri("/ui")
+        .header(header::HOST, "evil.com")
+        .body(Body::empty())
+        .unwrap();
+    let status = assert_anti_framing(host().into_secure_router(), request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_bearer_rejection_carries_anti_framing_headers() {
+    let request = Request::builder().uri("/ui").body(Body::empty()).unwrap();
+    let status =
+        assert_anti_framing(host().with_bearer_token("secret").into_router(), request).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}

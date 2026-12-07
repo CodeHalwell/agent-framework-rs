@@ -146,7 +146,20 @@ fn parse_sse_event_text(event_text: &str) -> Option<Result<MessageStreamEvent>> 
     let value: Value = match serde_json::from_str(&data) {
         Ok(v) => v,
         Err(e) => {
-            tracing::warn!(error = %e, data = %data, "A2A: unparseable SSE event data");
+            // The payload is remote-controlled and may carry conversation
+            // content or credentials echoed back by the server, so it stays
+            // out of the warn-level record (which typically reaches shared
+            // log sinks) and is only emitted at trace, for deliberate local
+            // debugging. Upstream splits its A2A diagnostics the same way:
+            // a generic message, with the details in a separate, lower-level
+            // record (.NET #10432). The serde error carries only a position
+            // and category, not the data.
+            tracing::warn!(
+                error = %e,
+                data_len = data.len(),
+                "A2A: unparseable SSE event data"
+            );
+            tracing::trace!(data = %data, "A2A: unparseable SSE event payload");
             return None;
         }
     };

@@ -99,8 +99,12 @@ async fn main() -> Result<()> {
         .name("analyst")
         .description("Weighs a question and gives a short verdict.")
         .build();
+    // `with_task_store()`: the default A2A host is message-only (no task is
+    // created or retained), so opt into the task store to have tasks to
+    // poll and cancel below.
     let router = A2ARouter::for_agent("analyst", agent, &base_url)
         .version("2.1.0")
+        .with_task_store()
         .into_router();
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
@@ -110,6 +114,9 @@ async fn main() -> Result<()> {
 
     // --- the client ----------------------------------------------------
     let client = A2AClient::from_url(&base_url)
+        // The local server's card advertises a plain-`http` endpoint; card
+        // URLs must be `https` unless this is opted into.
+        .allow_insecure_http(true)
         // Auth, when the server wants it. `with_header` covers anything else
         // (a tenant id, a trace header); both return Result because a bad
         // header value should fail here, not on every later request.

@@ -6,6 +6,28 @@
 //!   `tasks/cancel` (`message/stream` is rejected as unsupported since the card
 //!   advertises `streaming: false`).
 //!
+//! # Message-only by default
+//! By default (upstream .NET #10454, `MessageOnlyA2AServer`) `message/send`
+//! answers with an A2A **`Message`** (`role: "agent"`, echoing or minting a
+//! `contextId`) and stores nothing. `tasks/get`, `tasks/cancel`,
+//! `tasks/resubscribe`, and any `message/send` / `message/stream` whose
+//! message refers to a task (`taskId` or `referenceTaskIds`) are answered
+//! with `UnsupportedOperationError` (-32004), before the agent runs.
+//!
+//! Why: the task store has **no owner dimension**. A task is keyed only by
+//! its id, so anyone who learns an id can read the full request, reply and
+//! history back with `tasks/get` — and every `message/send` used to retain
+//! one, giving every caller's conversation to every other caller who
+//! obtained (or was handed) an id. A host that never creates tasks has
+//! nothing to leak. A `contextId` still lets a client correlate a
+//! conversation; it is a lookup id, not proof of ownership.
+//!
+//! [`A2ARouter::with_task_store`] restores the task behaviour (every
+//! `message/send` returns a completed `Task` retained in a bounded in-memory
+//! store, served by `tasks/get` / `tasks/cancel`). Enable it only for a
+//! single-user host, or one whose callers are all allowed to see each
+//! other's tasks.
+//!
 //! # Type ownership (note for coordinator)
 //! The A2A wire types ([`AgentCard`], the JSON-RPC envelope, Message/Part/Task/
 //! Artifact) are duplicated **locally** here on purpose: the sibling
@@ -17,9 +39,15 @@
 //! - `skills` are derived from the agent's name/description (one skill), not
 //!   from its tools: the core `SupportsAgentRun` trait exposes no tool list. Callers can
 //!   override via [`A2ARouter::skill`].
-//! - Every `message/send` completes synchronously into a terminal `completed`
-//!   `Task`; there is no `working`/`input-required` lifecycle. Consequently
-//!   `tasks/cancel` on a known task returns `TaskNotCancelableError` (-32002).
+//! - With [`A2ARouter::with_task_store`], every `message/send` completes
+//!   synchronously into a terminal `completed` `Task`; there is no
+//!   `working`/`input-required` lifecycle. Consequently `tasks/cancel` on a
+//!   known task returns `TaskNotCancelableError` (-32002). (Upstream instead
+//!   keeps tasks only for custom `IAgentHandler` registrations, wrapping the
+//!   store with caller isolation when an isolation-key provider is
+//!   registered; this port has neither, so the opt-in is a plain builder.)
+//! - Agent failures are reported to the caller as a generic JSON-RPC
+//!   internal error; the underlying error is logged server-side only.
 //! - `TaskStatus.timestamp` (optional in the spec) is omitted.
 
 use std::collections::{HashMap, VecDeque};
@@ -43,7 +71,9 @@ const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
-// A2A-specific error codes.
+const INTERNAL_ERROR: i64 = -32603;
+// A2A-specific error codes (A2A spec §8.2; `UnsupportedOperationError` is
+// -32004, the code upstream's `A2AErrorCode.UnsupportedOperation` maps to).
 const TASK_NOT_FOUND: i64 = -32001;
 const TASK_NOT_CANCELABLE: i64 = -32002;
 const UNSUPPORTED_OPERATION: i64 = -32004;
@@ -99,6 +129,10 @@ struct A2AMessage {
     context_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     task_id: Option<String>,
+    /// Other tasks this message refers to. Only inspected (to reject task
+    /// references in message-only mode); never produced.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    reference_task_ids: Option<Vec<String>>,
 }
 
 /// A message/artifact part. Only `kind: "text"` is produced here.
@@ -321,13 +355,16 @@ impl A2ATaskStore {
 struct A2AState {
     card: AgentCard,
     agent: Arc<dyn SupportsAgentRun>,
-    tasks: A2ATaskStore,
+    /// `None` = message-only (the default); `Some` = the opt-in task mode
+    /// ([`A2ARouter::with_task_store`]).
+    tasks: Option<A2ATaskStore>,
 }
 
 /// Serves one agent over the A2A protocol.
 pub struct A2ARouter {
     card: AgentCard,
     agent: Arc<dyn SupportsAgentRun>,
+    task_store: bool,
     max_tasks: usize,
     task_ttl: Option<Duration>,
     max_task_bytes: usize,
@@ -374,6 +411,7 @@ impl A2ARouter {
         Self {
             card,
             agent: reg.agent,
+            task_store: false,
             max_tasks: DEFAULT_MAX_TASKS,
             task_ttl: Some(DEFAULT_TASK_TTL),
             max_task_bytes: DEFAULT_MAX_TOTAL_BYTES,
@@ -386,8 +424,27 @@ impl A2ARouter {
         self
     }
 
+    /// Opt into **task mode**: every `message/send` returns a completed A2A
+    /// `Task`, retained in a bounded in-memory store and served by
+    /// `tasks/get` / `tasks/cancel`. Off by default — the host is
+    /// message-only (see the module docs).
+    ///
+    /// **The store has no owner dimension**: a task is looked up by id alone,
+    /// so any caller that can reach the endpoint and knows (or is handed) a
+    /// task id can read that task's request, reply and history. Enable this
+    /// only for a single-user host, or one whose callers may all see each
+    /// other's tasks; authentication ([`crate::security::HostingSecurity`])
+    /// gates *who* reaches the endpoint, not *which* tasks they can read.
+    ///
+    /// [`Self::max_tasks`], [`Self::task_ttl`], [`Self::no_task_ttl`] and
+    /// [`Self::max_task_bytes`] bound this store and have no effect without it.
+    pub fn with_task_store(mut self) -> Self {
+        self.task_store = true;
+        self
+    }
+
     /// Cap the number of retained tasks (oldest-first eviction beyond this).
-    /// Defaults to 1024.
+    /// Defaults to 1024. Only applies with [`Self::with_task_store`].
     pub fn max_tasks(mut self, max_tasks: usize) -> Self {
         self.max_tasks = max_tasks;
         self
@@ -432,10 +489,13 @@ impl A2ARouter {
 
     /// Build the axum router. Composable/nestable into a larger app.
     pub fn into_router(self) -> Router {
+        let tasks = self
+            .task_store
+            .then(|| A2ATaskStore::new(self.max_tasks, self.task_ttl, self.max_task_bytes));
         let state = Arc::new(A2AState {
             card: self.card,
             agent: self.agent,
-            tasks: A2ATaskStore::new(self.max_tasks, self.task_ttl, self.max_task_bytes),
+            tasks,
         });
         Router::new()
             .route("/.well-known/agent-card.json", get(agent_card))
@@ -479,15 +539,21 @@ async fn json_rpc(State(state): State<Arc<A2AState>>, body: String) -> Response 
     };
     let params = value.get("params").cloned().unwrap_or(Value::Null);
 
-    let result = match method {
-        "message/send" => handle_message_send(&state, params).await,
-        "tasks/get" => handle_tasks_get(&state, params),
-        "tasks/cancel" => handle_tasks_cancel(&state, params),
-        "message/stream" => Err(RpcErr::new(
+    let result = match (method, &state.tasks) {
+        ("message/send", _) => handle_message_send(&state, params).await,
+        ("tasks/get", Some(tasks)) => handle_tasks_get(tasks, params),
+        ("tasks/cancel", Some(tasks)) => handle_tasks_cancel(tasks, params),
+        // Message-only mode: no task operation is served (upstream's
+        // `MessageOnlyA2AServer` rejects get/list/cancel/subscribe alike).
+        ("tasks/get" | "tasks/cancel" | "tasks/resubscribe", None) => Err(task_not_supported()),
+        // Streaming is not implemented in either mode (the card advertises
+        // `streaming: false`), so a task-referencing stream request gets the
+        // same -32004 upstream returns before opening its stream.
+        ("message/stream", _) => Err(RpcErr::new(
             UNSUPPORTED_OPERATION,
             "Streaming is not supported by this agent",
         )),
-        other => Err(RpcErr::new(
+        (other, _) => Err(RpcErr::new(
             METHOD_NOT_FOUND,
             format!("Method not found: {other}"),
         )),
@@ -509,6 +575,18 @@ async fn handle_message_send(state: &A2AState, params: Value) -> Result<Value, R
                 .map_err(|e| RpcErr::new(INVALID_PARAMS, format!("Invalid params: {e}")))
         })?;
 
+    // Message-only mode cannot continue or refer to a task — reject before
+    // the agent runs (upstream `RejectTaskReferences`).
+    if state.tasks.is_none()
+        && (message.task_id.as_deref().is_some_and(|t| !t.is_empty())
+            || message
+                .reference_task_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty()))
+    {
+        return Err(task_not_supported());
+    }
+
     let input_text = message
         .parts
         .iter()
@@ -520,13 +598,36 @@ async fn handle_message_send(state: &A2AState, params: Value) -> Result<Value, R
         .agent
         .run(vec![Message::user(input_text)], None)
         .await
-        .map_err(|e| RpcErr::new(-32603, format!("Agent execution failed: {e}")))?;
+        .map_err(|e| {
+            // The error can carry a provider's raw body, tool output or
+            // internal paths; it belongs in the server's log, not in a reply
+            // to an arbitrary remote caller. Same helper (and the same
+            // `ENABLE_SENSITIVE_DATA` gate on the full text) as the DevUI and
+            // AG-UI surfaces; cf. upstream #10432 / #9460.
+            let public = crate::devui::log_run_failure("a2a", None, &e);
+            RpcErr::new(INTERNAL_ERROR, public)
+        })?;
     let response_text = run.text();
 
     let context_id = message
         .context_id
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    let Some(tasks) = &state.tasks else {
+        // Message-only: answer with a bare agent message, retaining nothing.
+        let reply = A2AMessage {
+            kind: "message".to_string(),
+            role: "agent".to_string(),
+            message_id: uuid::Uuid::new_v4().to_string(),
+            parts: vec![A2APart::text(response_text)],
+            context_id: Some(context_id),
+            task_id: None,
+            reference_task_ids: None,
+        };
+        return Ok(serde_json::to_value(&reply).unwrap_or(Value::Null));
+    };
+
     let task_id = uuid::Uuid::new_v4().to_string();
 
     let response_message = A2AMessage {
@@ -536,6 +637,7 @@ async fn handle_message_send(state: &A2AState, params: Value) -> Result<Value, R
         parts: vec![A2APart::text(response_text.clone())],
         context_id: Some(context_id.clone()),
         task_id: Some(task_id.clone()),
+        reference_task_ids: None,
     };
 
     let task = A2ATask {
@@ -554,21 +656,29 @@ async fn handle_message_send(state: &A2AState, params: Value) -> Result<Value, R
     };
 
     let value = serde_json::to_value(&task).unwrap_or(Value::Null);
-    state.tasks.insert(task_id, task);
+    tasks.insert(task_id, task);
     Ok(value)
 }
 
-fn handle_tasks_get(state: &A2AState, params: Value) -> Result<Value, RpcErr> {
+/// The error for any task operation on a message-only host.
+fn task_not_supported() -> RpcErr {
+    RpcErr::new(
+        UNSUPPORTED_OPERATION,
+        "Task operations are not supported by the message-only server",
+    )
+}
+
+fn handle_tasks_get(tasks: &A2ATaskStore, params: Value) -> Result<Value, RpcErr> {
     let id = task_id_param(&params)?;
-    match state.tasks.get(&id) {
+    match tasks.get(&id) {
         Some(task) => Ok(serde_json::to_value(task).unwrap_or(Value::Null)),
         None => Err(RpcErr::new(TASK_NOT_FOUND, format!("Task not found: {id}"))),
     }
 }
 
-fn handle_tasks_cancel(state: &A2AState, params: Value) -> Result<Value, RpcErr> {
+fn handle_tasks_cancel(tasks: &A2ATaskStore, params: Value) -> Result<Value, RpcErr> {
     let id = task_id_param(&params)?;
-    let exists = state.tasks.contains(&id);
+    let exists = tasks.contains(&id);
     if exists {
         // Tasks complete synchronously and are terminal, so they cannot be
         // canceled.

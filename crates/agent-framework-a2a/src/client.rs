@@ -13,6 +13,7 @@ use tokio::sync::RwLock;
 use agent_framework_core::error::{Error, Result};
 use agent_framework_core::streaming::Utf8StreamDecoder;
 
+use crate::card_policy::CardUrlPolicy;
 use crate::protocol;
 use crate::types::{
     AgentCard, MessageSendParams, MessageStreamEvent, PushNotificationConfig, SendMessageResult,
@@ -47,6 +48,14 @@ pub struct A2AClient {
     /// Cached agent card, once known (provided directly, or discovered via
     /// [`Self::get_agent_card`]).
     card: RwLock<Option<AgentCard>>,
+    /// Checks applied to endpoint URLs that come from an agent card (see
+    /// [`Self::allow_insecure_http`] / [`Self::with_allowed_hosts`]).
+    card_policy: CardUrlPolicy,
+    /// Whether `rpc_url` came from a card handed to [`Self::from_card`]. Such
+    /// a URL is re-checked on every request rather than at construction, so
+    /// the policy builders work in any order after `from_card` (and
+    /// `from_card` stays infallible).
+    rpc_url_from_card: bool,
 }
 
 impl A2AClient {
@@ -66,12 +75,22 @@ impl A2AClient {
             discovery_base: url,
             headers: HeaderMap::new(),
             card: RwLock::new(None),
+            card_policy: CardUrlPolicy::default(),
+            rpc_url_from_card: false,
         }
     }
 
     /// Create a client from an already-known [`AgentCard`]: requests are
     /// POSTed to `card.url` and [`Self::get_agent_card`] returns it directly,
     /// without ever fetching anything.
+    ///
+    /// `card.url` is subject to the card URL checks (absolute, `https` unless
+    /// [`Self::allow_insecure_http`], on an allowed host if
+    /// [`Self::with_allowed_hosts`] was set): a card is data and may come from
+    /// somewhere less trusted than the headers you attach. The check runs on
+    /// each request, so configure the policy with the builders after this
+    /// constructor; a refused URL fails the request with
+    /// [`Error::Configuration`] before anything is sent.
     pub fn from_card(card: AgentCard) -> Self {
         Self {
             http: crate::http_client(),
@@ -79,7 +98,49 @@ impl A2AClient {
             discovery_base: card.url.clone(),
             headers: HeaderMap::new(),
             card: RwLock::new(Some(card)),
+            card_policy: CardUrlPolicy::default(),
+            rpc_url_from_card: true,
         }
+    }
+
+    /// Accept plain-`http` endpoint URLs from agent cards (default `false`:
+    /// card URLs must be `https`). Mirrors upstream's
+    /// `A2AAgentOptions.AllowAgentCardHostsInsecureHttp`.
+    ///
+    /// `http` sends every request — and the auth headers configured on this
+    /// client — unencrypted, so enable it only for local development or
+    /// trusted networks. This governs URLs taken **from a card** only: a URL
+    /// you pass to [`Self::from_url`] yourself is used as given.
+    pub fn allow_insecure_http(mut self, allow: bool) -> Self {
+        self.card_policy.set_allow_insecure_http(allow);
+        self
+    }
+
+    /// Limit the hosts an agent card may point this client at (default: any
+    /// host). Upstream makes the equivalent `allowedHosts` parameter
+    /// mandatory; here it is an opt-in builder, but configuring it is
+    /// recommended whenever the card is fetched from — or supplied by —
+    /// a source you do not fully control, since the card's `url` decides
+    /// where your auth headers go.
+    ///
+    /// Each entry is a host name or IP literal with an optional port
+    /// (`contoso.com`, `contoso.com:8443`, `[::1]:8443`). An entry without a
+    /// port allows any port on that host; with a port, only that port (the
+    /// scheme's default port counts, so `contoso.com:443` matches
+    /// `https://contoso.com/`). Host names compare case-insensitively. An
+    /// **empty** list allows no host, so every card URL is refused. Schemes,
+    /// paths and wildcards are not supported: such an entry is an
+    /// [`Error::Configuration`].
+    ///
+    /// Only card URLs are checked; redirects are never followed by this
+    /// crate's HTTP client, so a `3xx` cannot route around the list.
+    pub fn with_allowed_hosts<I, S>(mut self, hosts: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.card_policy.set_allowed_hosts(hosts)?;
+        Ok(self)
     }
 
     /// Add a header (e.g. `Authorization`, or a custom API-key header) sent
@@ -100,13 +161,11 @@ impl A2AClient {
 
     /// Override the request timeout (reqwest's default is no timeout).
     pub fn with_timeout(mut self, timeout: Duration) -> Result<Self> {
-        // Rebuilt from scratch, so the framework `User-Agent` `http_client`
-        // sets has to be set again or a timed client would drop it.
-        self.http = reqwest::Client::builder()
-            .user_agent(agent_framework_core::user_agent::user_agent(
-                env!("CARGO_PKG_NAME"),
-                env!("CARGO_PKG_VERSION"),
-            ))
+        // Rebuilt from the shared builder, so the framework `User-Agent` and
+        // the never-follow redirect policy (see `crate::http_client_builder`)
+        // survive; building from `reqwest::Client::builder()` would silently
+        // re-enable redirects for timed clients.
+        self.http = crate::http_client_builder()
             .timeout(timeout)
             .build()
             .map_err(|e| Error::Configuration(format!("failed to build A2A http client: {e}")))?;
@@ -137,6 +196,13 @@ impl A2AClient {
     /// entirely, mirroring the `a2a-sdk` Python package's `Client.get_card`.
     /// On success either way, also updates the JSON-RPC endpoint used by
     /// subsequent calls to the card's `url`.
+    ///
+    /// The card's `url` must pass the card URL checks first (absolute,
+    /// `https` unless [`Self::allow_insecure_http`], on an allowed host if
+    /// [`Self::with_allowed_hosts`] was set — upstream .NET #10477). If the
+    /// base card's URL is refused this returns [`Error::Configuration`] and
+    /// keeps the configured endpoint; if only the extended card's URL is
+    /// refused, the upgrade is treated as failed and the base card is kept.
     ///
     /// Idempotent: once a card is known (from either path, or from
     /// [`Self::from_card`] — which never attempts the extended-card upgrade,
@@ -173,12 +239,23 @@ impl A2AClient {
                     })?
             }
         };
+        // A refused card URL fails discovery as a configuration error,
+        // leaving the endpoint and the cache untouched: requests keep going
+        // to the URL the caller configured (which `A2AAgent::run`'s
+        // best-effort discovery relies on), and the card is not cached, so
+        // a later call re-checks after the policy is fixed.
+        self.card_policy.check(&card.url)?;
         *self.rpc_url.write().await = card.url.clone();
         if card.supports_authenticated_extended_card {
-            match self.get_extended_card().await {
+            match self
+                .get_extended_card()
+                .await
+                .and_then(|extended| self.card_policy.check(&extended.url).map(|()| extended))
+            {
                 Ok(extended) => {
                     // The extended card may advertise a different RPC
-                    // endpoint for authenticated traffic — adopt it.
+                    // endpoint for authenticated traffic — adopt it (it
+                    // passed the same URL checks as the base card).
                     *self.rpc_url.write().await = extended.url.clone();
                     card = extended;
                 }
@@ -327,7 +404,7 @@ impl A2AClient {
     /// `Message | Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent`
     /// union over SSE.
     async fn stream_request(&self, method: &str, params: Value) -> Result<A2AEventStream> {
-        let url = self.rpc_url().await;
+        let url = self.request_url().await?;
         let id = uuid::Uuid::new_v4().to_string();
         let body = protocol::build_request(&id, method, params);
         let resp = self
@@ -347,8 +424,20 @@ impl A2AClient {
         Ok(parse_sse_stream(resp).boxed())
     }
 
-    async fn call(&self, method: &str, params: Value) -> Result<Value> {
+    /// The endpoint to POST to, re-checked against the card URL policy when
+    /// it came from a card given to [`Self::from_card`]. (A discovered card's
+    /// URL was checked before it was adopted; a constructor URL is the
+    /// caller's own and is not checked.)
+    async fn request_url(&self) -> Result<String> {
         let url = self.rpc_url().await;
+        if self.rpc_url_from_card {
+            self.card_policy.check(&url)?;
+        }
+        Ok(url)
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let url = self.request_url().await?;
         let id = uuid::Uuid::new_v4().to_string();
         let body = protocol::build_request(&id, method, params);
         let resp = self

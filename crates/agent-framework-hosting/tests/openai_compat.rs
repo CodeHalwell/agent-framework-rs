@@ -9,7 +9,8 @@ use serde_json::json;
 
 use common::{
     parse_sse, parse_sse_json, post_json, post_raw, AnnounceThenStreamAgent, CancelTrackingAgent,
-    MockAgent, RecordingAgent, ResolvedCallAgent, StreamStep, StreamingAgent, ToolCallingAgent,
+    FailWhen, FailingAgent, MockAgent, RecordingAgent, ResolvedCallAgent, StreamStep,
+    StreamingAgent, ToolCallingAgent, LEAKY_ERROR_TEXT,
 };
 
 fn router() -> axum::Router {
@@ -688,4 +689,27 @@ async fn an_ordinary_request_still_reaches_the_agent_as_text() {
         .contents
         .iter()
         .all(|c| c.as_function_call().is_none() && c.as_function_result().is_none()));
+}
+
+/// A failed run is reported to the caller generically, buffered or
+/// streamed; the detail is for the server log only (upstream #10432's
+/// principle, applied as DevUI, AG-UI and A2A hosting already do).
+#[tokio::test]
+async fn an_agent_failure_is_reported_without_its_detail() {
+    for (when, stream) in [(FailWhen::OnCall, false), (FailWhen::MidStream, true)] {
+        let app =
+            OpenAiRouter::for_agent("failing", FailingAgent::new("f1", when).arc()).into_router();
+        let body = json!({
+            "model": "failing",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": stream,
+        });
+        let (_, raw) = post_raw(app, "/v1/chat/completions", body.to_string()).await;
+        assert!(!raw.contains(LEAKY_ERROR_TEXT), "leaked: {raw}");
+        assert!(!raw.contains("sk-secret"), "leaked: {raw}");
+        assert!(
+            raw.contains("server_error"),
+            "still reports an error: {raw}"
+        );
+    }
 }
