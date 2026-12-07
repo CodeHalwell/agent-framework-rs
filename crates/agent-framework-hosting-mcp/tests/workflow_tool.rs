@@ -435,3 +435,52 @@ fn returns_generic_error_result_when_factory_fails() {
     );
     assert!(!logs.text().contains("secret endpoint"));
 }
+
+/// A non-object input schema whose items reference `$defs` (draft 2019-09
+/// on) stays resolvable once wrapped under the argument name, as schemars'
+/// `definitions` does.
+#[tokio::test]
+async fn wrapping_keeps_dollar_defs_references_resolvable() {
+    let workflow = single("count", None, |value, ctx| {
+        Box::pin(async move {
+            ctx.yield_output(value.as_array().map_or(0, Vec::len) as i64)
+                .await
+        })
+    })
+    .build()
+    .unwrap();
+    let tool = WorkflowMcpTool::builder(workflow)
+        .input_schema(json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "array",
+            "items": { "$ref": "#/$defs/Item" },
+            "$defs": {
+                "Item": {
+                    "type": "object",
+                    "properties": { "name": { "type": "string" } },
+                    "required": ["name"],
+                }
+            },
+        }))
+        .build()
+        .expect("the wrapped schema compiles");
+
+    let definition = tool.tool().await.unwrap();
+    assert!(definition.input_schema["$defs"]["Item"].is_object());
+
+    let ok = tool
+        .call_tool(
+            "workflow",
+            Some(&args(json!({"input": [{"name": "a"}, {"name": "b"}]}))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.content, vec![ContentBlock::Text("2".into())]);
+
+    // The reference is enforced, not merely resolvable.
+    let err = protocol_error(
+        tool.call_tool("workflow", Some(&args(json!({"input": [{"nope": 1}]}))))
+            .await,
+    );
+    assert_eq!(err.code, error_codes::INVALID_PARAMS);
+}

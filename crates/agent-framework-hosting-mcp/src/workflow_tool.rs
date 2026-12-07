@@ -167,19 +167,26 @@ fn contract(input_schema: Value, argument_name: &str) -> Result<InputContract> {
     let wrapped = input_schema.get("type").and_then(Value::as_str) != Some("object");
     let schema = if wrapped {
         let mut inner = input_schema;
-        // Keep schemars' `definitions` resolvable from the wrapper's root.
-        let definitions = inner.as_object_mut().and_then(|o| {
-            o.remove("$schema");
-            o.remove("definitions")
-        });
+        // Local references (`#/definitions/...` from schemars and draft 7,
+        // `#/$defs/...` from 2019-09 on) resolve from the document root, so
+        // both definition maps move up to the wrapper, which becomes the root.
+        let mut hoisted = Vec::new();
+        if let Some(object) = inner.as_object_mut() {
+            object.remove("$schema");
+            for key in ["definitions", "$defs"] {
+                if let Some(definitions) = object.remove(key) {
+                    hoisted.push((key, definitions));
+                }
+            }
+        }
         let mut wrapper = json!({
             "type": "object",
             "properties": { argument_name: inner },
             "required": [argument_name],
             "additionalProperties": false,
         });
-        if let Some(definitions) = definitions {
-            wrapper["definitions"] = definitions;
+        for (key, definitions) in hoisted {
+            wrapper[key] = definitions;
         }
         wrapper
     } else {

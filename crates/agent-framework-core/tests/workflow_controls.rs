@@ -355,3 +355,48 @@ async fn shareable_executors_still_run_concurrently() {
     assert!(first.into_run().await.is_ok());
     assert!(second.into_run().await.is_ok());
 }
+
+/// Pauses for external input and keeps per-run state in the instance.
+struct ExclusiveAsker;
+
+#[async_trait]
+impl Executor for ExclusiveAsker {
+    fn id(&self) -> &str {
+        "ask"
+    }
+    async fn execute(&self, _message: Value, ctx: WorkflowContext) -> Result<()> {
+        ctx.request_info(json!("approve?")).await
+    }
+    fn supports_concurrent_shared_execution(&self) -> bool {
+        false
+    }
+}
+
+/// A parent dropped while its exclusive sub-workflow is paused must not leave
+/// the child claimed: the next parent run invokes the child afresh.
+#[tokio::test]
+async fn a_dropped_parent_releases_its_paused_exclusive_child() {
+    let child = WorkflowBuilder::new()
+        .add_executor(Arc::new(ExclusiveAsker))
+        .set_start("ask")
+        .build()
+        .unwrap();
+    let parent = WorkflowBuilder::new()
+        .add_executor(Arc::new(WorkflowExecutor::new("sub", child)))
+        .set_start("sub")
+        .build()
+        .unwrap();
+    assert!(
+        parent.is_exclusive(),
+        "an exclusive child makes the parent exclusive"
+    );
+
+    let first = parent.run(json!(null)).await.unwrap();
+    assert_eq!(first.pending_requests().len(), 1, "the child paused");
+    // While the paused parent is alive, it still owns the child.
+    assert!(parent.run(json!(null)).await.is_err());
+    drop(first);
+
+    let second = parent.run(json!(null)).await.expect("child released");
+    assert_eq!(second.pending_requests().len(), 1);
+}

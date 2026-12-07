@@ -782,6 +782,13 @@ impl Workflow {
         &self.shared.graph_signature
     }
 
+    /// Whether this workflow admits one live run at a time, because one of
+    /// its executors does not support concurrent shared execution (see
+    /// [`Executor::supports_concurrent_shared_execution`]).
+    pub fn is_exclusive(&self) -> bool {
+        !self.shared.exclusive_executors.is_empty()
+    }
+
     /// Run the workflow to completion (or until it pauses awaiting external
     /// input), returning the run handle with observed events and final state.
     pub async fn run(&self, input: impl Into<Value>) -> Result<WorkflowRun> {
