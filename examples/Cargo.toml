@@ -134,6 +134,10 @@ name = "foundry_embeddings"
 path = "providers/foundry_embeddings.rs"
 
 [[example]]
+name = "cohere_embeddings"
+path = "providers/cohere_embeddings.rs"
+
+[[example]]
 name = "anthropic"
 path = "providers/anthropic.rs"
 

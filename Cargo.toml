@@ -31,6 +31,7 @@ members = [
     "crates/agent-framework-copilotstudio",
     "crates/agent-framework-purview",
     "crates/agent-framework-tools",
+    "crates/agent-framework-cohere",
     "crates/agent-framework",
     "examples",
     "xtask",
@@ -162,6 +163,7 @@ agent-framework-azure-documentdb = { path = "crates/agent-framework-azure-docume
 agent-framework-cosmos = { path = "crates/agent-framework-cosmos", version = "0.16.0" }
 agent-framework-copilotstudio = { path = "crates/agent-framework-copilotstudio", version = "0.16.0" }
 agent-framework-purview = { path = "crates/agent-framework-purview", version = "0.16.0" }
+agent-framework-cohere = { path = "crates/agent-framework-cohere", version = "0.16.0" }
 agent-framework-tools = { path = "crates/agent-framework-tools", version = "0.16.0" }
 
 [profile.release]

@@ -13,6 +13,7 @@
 //! | `ollama` | [`agent_framework_ollama`] — Ollama (local/remote, OpenAI-compatible) | no |
 //! | `gemini` | [`agent_framework_gemini`] — Google Gemini `generateContent` API | no |
 //! | `mistral` | [`agent_framework_mistral`] — Mistral AI Chat Completions API | no |
+//! | `cohere` | [`agent_framework_cohere`] — Cohere multimodal embeddings (Cohere API and Microsoft Foundry) | no |
 //! | `foundry-local` | [`agent_framework_foundry_local`] — Microsoft Foundry Local (OpenAI-compatible localhost endpoint) | no |
 //! | `bedrock` | [`agent_framework_bedrock`] — AWS Bedrock Converse API (SigV4-signed) | no |
 //! | `github-copilot` | [`agent_framework_github_copilot`] — GitHub Copilot chat API | no |
@@ -87,6 +88,10 @@ pub use agent_framework_gemini as gemini;
 /// The Mistral AI provider (enable the `mistral` feature).
 #[cfg(feature = "mistral")]
 pub use agent_framework_mistral as mistral;
+
+/// The Cohere embeddings provider (enable the `cohere` feature).
+#[cfg(feature = "cohere")]
+pub use agent_framework_cohere as cohere;
 
 /// The Microsoft Foundry Local provider (enable the `foundry-local` feature).
 #[cfg(feature = "foundry-local")]
@@ -200,6 +205,9 @@ pub mod prelude {
 
     #[cfg(feature = "mistral")]
     pub use agent_framework_mistral::{MistralChatClient, MistralEmbeddingClient};
+
+    #[cfg(feature = "cohere")]
+    pub use agent_framework_cohere::{CohereEmbeddingClient, CohereFoundryEmbeddingClient};
 
     #[cfg(feature = "foundry-local")]
     pub use agent_framework_foundry_local::FoundryLocalChatClient;

@@ -18,6 +18,8 @@ anthropic = ["dep:agent-framework-anthropic"]
 ollama = ["dep:agent-framework-ollama"]
 gemini = ["dep:agent-framework-gemini"]
 mistral = ["dep:agent-framework-mistral"]
+# Cohere multimodal embeddings (Cohere API and Cohere models in Microsoft Foundry).
+cohere = ["dep:agent-framework-cohere"]
 foundry-local = ["dep:agent-framework-foundry-local"]
 bedrock = ["dep:agent-framework-bedrock"]
 github-copilot = ["dep:agent-framework-github-copilot"]
@@ -133,6 +135,7 @@ full = [
     "ollama",
     "gemini",
     "mistral",
+    "cohere",
     "foundry-local",
     "bedrock",
     "github-copilot",
@@ -160,6 +163,7 @@ agent-framework-anthropic = { workspace = true, optional = true }
 agent-framework-ollama = { workspace = true, optional = true }
 agent-framework-gemini = { workspace = true, optional = true }
 agent-framework-mistral = { workspace = true, optional = true }
+agent-framework-cohere = { workspace = true, optional = true }
 agent-framework-foundry-local = { workspace = true, optional = true }
 agent-framework-bedrock = { workspace = true, optional = true }
 agent-framework-github-copilot = { workspace = true, optional = true }

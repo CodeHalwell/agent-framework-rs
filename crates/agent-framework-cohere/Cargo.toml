@@ -1,0 +1,24 @@
+[package]
+name = "agent-framework-cohere"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "Cohere multimodal embeddings (Cohere API and Microsoft Foundry) for agent-framework-rs"
+
+[dependencies]
+agent-framework-core = { workspace = true }
+# `TokenCredential` (and `DefaultAzureCredential` for `from_env`) for Entra ID
+# authentication against Cohere models deployed in Microsoft Foundry.
+agent-framework-azure = { workspace = true }
+async-trait = { workspace = true }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

@@ -1,11 +1,11 @@
-//! Azure AI Foundry text embeddings, over either of its two surfaces.
+//! Azure AI Foundry text embeddings, from either of its two endpoints.
 //!
-//! A Foundry **project** endpoint -- the same one `FoundryChatClient` takes --
-//! now works directly: the client derives the resource-scoped
-//! `{resource}/openai/v1/embeddings` route from it, path-versioned and Entra
-//! ID only. Before that derivation existed, embeddings needed a separately
-//! provisioned Foundry **Models** inference endpoint, which is still
-//! supported and still wins when both are configured.
+//! Both endpoints lead to the same OpenAI-compatible route,
+//! `{resource}/openai/v1/embeddings`. A Foundry **project** endpoint -- the
+//! same one `FoundryChatClient` takes -- is mapped onto it (Entra ID only),
+//! and so is a Foundry **Models** endpoint (key or Entra ID), which wins
+//! when both are configured. Image embeddings moved to
+//! `CohereFoundryEmbeddingClient` (see the `cohere_embeddings` example).
 //!
 //! `from_env` picks the surface: `FOUNDRY_MODELS_ENDPOINT` if set, otherwise
 //! `FOUNDRY_PROJECT_ENDPOINT` (or `FOUNDRY_ENDPOINT`). Skips gracefully
@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use agent_framework::azure::DefaultAzureCredential;
 use agent_framework::foundry::embeddings::{
-    openai_model_base_url, FoundryEmbeddingClient, DEFAULT_SCOPE,
+    models_openai_base_url, openai_model_base_url, FoundryEmbeddingClient, DEFAULT_SCOPE,
 };
 use agent_framework::prelude::*;
 
@@ -31,6 +31,9 @@ async fn main() -> Result<()> {
     let project = "https://my-res.services.ai.azure.com/api/projects/my-proj";
     println!("project endpoint : {project}");
     println!("model route      : {}", openai_model_base_url(project)?);
+    let models = "https://my-res.services.ai.azure.com/models";
+    println!("models endpoint  : {models}");
+    println!("model route      : {}", models_openai_base_url(models)?);
 
     if std::env::var("FOUNDRY_MODELS_ENDPOINT").is_err()
         && std::env::var("FOUNDRY_PROJECT_ENDPOINT").is_err()
