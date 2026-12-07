@@ -162,33 +162,47 @@ impl WorkflowMcpToolBuilder {
     }
 }
 
+/// The `$id` given to a wrapped workflow input schema that has none, making
+/// it an embedded schema resource (see [`contract`]).
+const EMBEDDED_INPUT_SCHEMA_ID: &str = "urn:agent-framework:hosting-mcp:workflow-input";
+
+/// Whether `schema` contains a `$ref` anywhere.
+fn contains_ref(schema: &Value) -> bool {
+    match schema {
+        Value::Object(object) => object.contains_key("$ref") || object.values().any(contains_ref),
+        Value::Array(items) => items.iter().any(contains_ref),
+        _ => false,
+    }
+}
+
 /// Build the tool's contract from a workflow input schema.
 fn contract(input_schema: Value, argument_name: &str) -> Result<InputContract> {
     let wrapped = input_schema.get("type").and_then(Value::as_str) != Some("object");
     let schema = if wrapped {
         let mut inner = input_schema;
-        // Local references (`#/definitions/...` from schemars and draft 7,
-        // `#/$defs/...` from 2019-09 on) resolve from the document root, so
-        // both definition maps move up to the wrapper, which becomes the root.
-        let mut hoisted = Vec::new();
+        // Nesting the schema under `properties.<argument>` would change what
+        // every local reference inside it means: `#`, `#/items` and
+        // `#/$defs/...` resolve against the document root, which would now be
+        // the wrapper. Giving the input schema its own `$id` makes it an
+        // embedded resource, so its references keep resolving against itself
+        // (JSON Schema's own mechanism for this, not a rewrite of `$ref`s).
+        // A schema that already names itself keeps its `$id`, and one with no
+        // `$ref` at all is left exactly as upstream advertises it.
+        let has_refs = contains_ref(&inner);
         if let Some(object) = inner.as_object_mut() {
             object.remove("$schema");
-            for key in ["definitions", "$defs"] {
-                if let Some(definitions) = object.remove(key) {
-                    hoisted.push((key, definitions));
-                }
+            if has_refs {
+                object
+                    .entry("$id")
+                    .or_insert_with(|| Value::String(EMBEDDED_INPUT_SCHEMA_ID.to_string()));
             }
         }
-        let mut wrapper = json!({
+        json!({
             "type": "object",
             "properties": { argument_name: inner },
             "required": [argument_name],
             "additionalProperties": false,
-        });
-        for (key, definitions) in hoisted {
-            wrapper[key] = definitions;
-        }
-        wrapper
+        })
     } else {
         input_schema
     };

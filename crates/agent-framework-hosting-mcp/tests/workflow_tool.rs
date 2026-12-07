@@ -466,7 +466,7 @@ async fn wrapping_keeps_dollar_defs_references_resolvable() {
         .expect("the wrapped schema compiles");
 
     let definition = tool.tool().await.unwrap();
-    assert!(definition.input_schema["$defs"]["Item"].is_object());
+    assert!(definition.input_schema["properties"]["input"]["$defs"]["Item"].is_object());
 
     let ok = tool
         .call_tool(
@@ -481,6 +481,41 @@ async fn wrapping_keeps_dollar_defs_references_resolvable() {
     let err = protocol_error(
         tool.call_tool("workflow", Some(&args(json!({"input": [{"nope": 1}]}))))
             .await,
+    );
+    assert_eq!(err.code, error_codes::INVALID_PARAMS);
+}
+
+/// A root reference inside a wrapped schema still means the workflow's input
+/// schema, not the MCP argument wrapper around it.
+#[tokio::test]
+async fn wrapping_keeps_root_references_pointing_at_the_input_schema() {
+    let workflow = single("echo", None, |value, ctx| {
+        Box::pin(async move { ctx.yield_output(value.to_string()).await })
+    })
+    .build()
+    .unwrap();
+    // A list whose items are integers or, recursively, such lists.
+    let tool = WorkflowMcpTool::builder(workflow)
+        .input_schema(json!({
+            "type": "array",
+            "items": { "anyOf": [{ "type": "integer" }, { "$ref": "#" }] },
+        }))
+        .build()
+        .unwrap();
+
+    let ok = tool
+        .call_tool("workflow", Some(&args(json!({"input": [1, [2, [3]]]}))))
+        .await
+        .unwrap();
+    assert!(!ok.is_error, "a nested list is valid input");
+
+    // With `#` resolving to the wrapper, this would be accepted instead.
+    let err = protocol_error(
+        tool.call_tool(
+            "workflow",
+            Some(&args(json!({"input": [1, {"input": [2]}]}))),
+        )
+        .await,
     );
     assert_eq!(err.code, error_codes::INVALID_PARAMS);
 }
