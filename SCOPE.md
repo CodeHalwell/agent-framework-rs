@@ -155,7 +155,7 @@ from the roadmap, not from this file.
   `AF_MONGODB_TEST_URL` and `AF_DOCUMENTDB_TEST_URL`, which CI does not
   start. The Redis vector store's live tests likewise need a Redis with
   Search and JSON (`AF_REDIS_SEARCH_TEST_URL`).
-- **Adopting `azure_data_cosmos`** (1.0.0 stable since 2026-10) behind an
+- **Adopting `azure_data_cosmos`** (stable since 2026-10; 1.1.0 since 2026-12-03) behind an
   optional feature, as `entra-sdk` does for credentials. Roughly 1,540 of
   `agent-framework-cosmos`'s 5,222 lines are the REST plumbing and
   resource-token signing the official client now does. Not a defect — the

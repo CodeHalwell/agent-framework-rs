@@ -4905,10 +4905,10 @@
           },
           "ConfineWorkingDirectory": {
             "rust": [
-              "agent_framework_tools::shell::tool::LocalShellToolBuilder::confine_workdir"
+              "agent_framework_tools::shell::tool::LocalShellToolBuilder::disable_workdir_reset_on_each_call"
             ],
             "status": "mapped",
-            "note": "Re-anchors each persistent command with a quoted cd; it does not confine file access."
+            "note": "Renamed upstream to DisableWorkingDirectoryResetOnEachCall (#10487), flag inverted; the deprecated confine_workdir alias remains. Re-anchors each persistent command with a quoted cd; it does not confine file access."
           },
           "Environment": {
             "rust": [
@@ -5783,10 +5783,10 @@
           },
           "SupportsConcurrentSharedExecution": {
             "rust": [
-              "agent_framework_core::workflow::executor::Executor"
+              "agent_framework_core::workflow::executor::Executor::supports_concurrent_shared_execution"
             ],
-            "status": "adapted",
-            "note": "The Executor trait requires Send + Sync, so every instance is assumed safe to share across concurrent runs."
+            "status": "mapped",
+            "note": "Defaults to true. A workflow with any executor returning false admits one live run at a time: another run is refused until the first WorkflowRun is dropped (upstream #10406)."
           },
           "SupportsResetting": {
             "rust": [
@@ -5931,10 +5931,10 @@
           },
           "SupportsConcurrentSharedExecution": {
             "rust": [
-              "agent_framework_core::workflow::executor::Executor"
+              "agent_framework_core::workflow::executor::Executor::supports_concurrent_shared_execution"
             ],
-            "status": "adapted",
-            "note": "Executor requires Send + Sync, so shared instances are assumed safe under concurrent runs."
+            "status": "mapped",
+            "note": "Defaults to true. A workflow with any executor returning false admits one live run at a time: another run is refused until the first WorkflowRun is dropped (upstream #10406)."
           },
           "SupportsResetting": {
             "rust": [

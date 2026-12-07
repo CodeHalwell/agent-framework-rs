@@ -175,6 +175,54 @@ pub(crate) struct WorkflowShared {
     /// [`Intermediate`](WorkflowEvent::Intermediate) events (see
     /// [`WorkflowBuilder::intermediate_output_from`]).
     pub intermediate_executors: HashSet<String>,
+    /// The executors that cannot serve two runs at once (see
+    /// [`Executor::supports_concurrent_shared_execution`]), sorted. Empty
+    /// means runs of this workflow may overlap freely.
+    pub exclusive_executors: Vec<String>,
+    /// Set while a run of a workflow with `exclusive_executors` is alive.
+    pub run_claimed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// A claim on a workflow whose executors cannot be shared between
+/// concurrent runs; released when the run holding it is dropped.
+struct RunClaim(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for RunClaim {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl WorkflowShared {
+    /// Claim the workflow for one run when any executor refuses concurrent
+    /// shared execution (upstream #10406). `None` when no claim is needed.
+    fn claim_run(&self) -> Result<Option<RunClaim>> {
+        if self.exclusive_executors.is_empty() {
+            return Ok(None);
+        }
+        if self
+            .run_claimed
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(Error::Workflow(format!(
+                "workflow is already running, and executor(s) {} do not support concurrent \
+                 shared execution; finish or drop the existing run first, or build a separate \
+                 workflow instance per concurrent run",
+                self.exclusive_executors
+                    .iter()
+                    .map(|id| format!("'{id}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        Ok(Some(RunClaim(self.run_claimed.clone())))
+    }
 }
 
 /// Fluent builder for a [`Workflow`]. Rust equivalent of `WorkflowBuilder`.
@@ -599,6 +647,13 @@ impl WorkflowBuilder {
         .map_err(|e| Error::Workflow(e.to_string()))?;
 
         let graph_signature = compute_graph_signature(&self.executors, &self.edge_groups, &start);
+        let mut exclusive_executors: Vec<String> = self
+            .executors
+            .iter()
+            .filter(|(_, e)| !e.supports_concurrent_shared_execution())
+            .map(|(id, _)| id.clone())
+            .collect();
+        exclusive_executors.sort();
 
         Ok(Workflow {
             shared: Arc::new(WorkflowShared {
@@ -614,6 +669,8 @@ impl WorkflowBuilder {
                 output_executors: self.output_executors.into_iter().collect(),
                 intermediate_executors: self.intermediate_executors.into_iter().collect(),
                 telemetry: self.telemetry,
+                exclusive_executors,
+                run_claimed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }),
         })
     }
@@ -728,7 +785,9 @@ impl Workflow {
     /// Run the workflow to completion (or until it pauses awaiting external
     /// input), returning the run handle with observed events and final state.
     pub async fn run(&self, input: impl Into<Value>) -> Result<WorkflowRun> {
+        let claim = self.shared.claim_run()?;
         let mut run = WorkflowRun::new(self.shared.clone(), None);
+        run.claim = claim;
         run.start(input.into()).await?;
         Ok(run)
     }
@@ -744,8 +803,13 @@ impl Workflow {
         let input = input.into();
         let session_id = uuid::Uuid::new_v4().to_string();
         let run_session_id = session_id.clone();
+        // Claim before spawning, so a second `run_stream` started right after
+        // this one is refused deterministically rather than by task order.
+        let claim = shared.claim_run();
         let handle = tokio::spawn(async move {
+            let claim = claim?;
             let mut run = WorkflowRun::new(shared, Some(tx));
+            run.claim = claim;
             run.session_id = run_session_id;
             let result = run.start(input).await;
             // Drop the streaming sender so the receiver observes end-of-stream;
@@ -807,7 +871,9 @@ impl Workflow {
             .await?
             .ok_or_else(|| Error::Workflow(format!("checkpoint '{checkpoint_id}' not found")))?;
         self.check_graph_signature(&cp, validate)?;
+        let claim = self.shared.claim_run()?;
         let mut run = WorkflowRun::new(self.shared.clone(), None);
+        run.claim = claim;
         run.restore(cp).await?;
         Ok(run)
     }
@@ -903,6 +969,10 @@ pub struct WorkflowRun {
     event_tx: Option<UnboundedSender<WorkflowEvent>>,
     halt: Arc<std::sync::atomic::AtomicBool>,
     session_id: String,
+    /// Held for the run's lifetime when the workflow's executors cannot be
+    /// shared between concurrent runs (see
+    /// [`Executor::supports_concurrent_shared_execution`]).
+    claim: Option<RunClaim>,
 }
 
 impl WorkflowRun {
@@ -925,6 +995,7 @@ impl WorkflowRun {
             event_tx,
             halt: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_id: uuid::Uuid::new_v4().to_string(),
+            claim: None,
         }
     }
 

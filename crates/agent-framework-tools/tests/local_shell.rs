@@ -439,7 +439,7 @@ async fn persistent_preserves_cwd_and_exports_across_calls() {
     std::fs::create_dir(&sub).unwrap();
     let tool = persistent()
         .workdir(dir.path())
-        .confine_workdir(false)
+        .disable_workdir_reset_on_each_call(true)
         .build()
         .unwrap();
     tool.run("export AF_TEST_MARKER=xyz", None).await.unwrap();
@@ -738,7 +738,7 @@ async fn cancelled_persistent_run_kills_the_command_immediately() {
     let dir = TempDir::new("cancel-persistent");
     let pidfile = dir.path().join("pid");
     let tool = persistent()
-        .confine_workdir(false)
+        .disable_workdir_reset_on_each_call(true)
         .timeout(None)
         .build()
         .unwrap();
@@ -771,7 +771,10 @@ async fn persistent_env_is_applied() {
 
 #[tokio::test]
 async fn clones_share_the_persistent_shell() {
-    let tool = persistent().confine_workdir(false).build().unwrap();
+    let tool = persistent()
+        .disable_workdir_reset_on_each_call(true)
+        .build()
+        .unwrap();
     let clone = tool.clone();
     tool.run("export AF_SHARED=1", None).await.unwrap();
     assert_eq!(

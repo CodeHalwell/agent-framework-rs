@@ -125,7 +125,7 @@ pub struct LocalShellToolBuilder {
     mode: ShellMode,
     shell: Option<ShellSpec>,
     workdir: Option<PathBuf>,
-    confine_workdir: bool,
+    reset_workdir: bool,
     env: Vec<(String, String)>,
     clean_env: bool,
     policy: ShellPolicy,
@@ -142,7 +142,7 @@ impl Default for LocalShellToolBuilder {
             mode: ShellMode::Persistent,
             shell: None,
             workdir: None,
-            confine_workdir: true,
+            reset_workdir: true,
             env: Vec::new(),
             clean_env: false,
             policy: ShellPolicy::new(),
@@ -161,7 +161,7 @@ impl std::fmt::Debug for LocalShellToolBuilder {
             .field("mode", &self.mode)
             .field("shell", &self.shell)
             .field("workdir", &self.workdir)
-            .field("confine_workdir", &self.confine_workdir)
+            .field("reset_workdir", &self.reset_workdir)
             .field(
                 "env_keys",
                 &self.env.iter().map(|(k, _)| k).collect::<Vec<_>>(),
@@ -199,16 +199,33 @@ impl LocalShellToolBuilder {
         self
     }
 
-    /// In persistent mode, prefix every command with a `cd` back into the
-    /// working directory so one call's `cd` does not leak into the next.
-    /// Default `true`.
+    /// In persistent mode, stop prefixing every command with a `cd` back into
+    /// the working directory, so one call's `cd` carries over to the next.
+    /// Default `false`: by default each call starts in the working directory.
     ///
-    /// This is a re-anchor, **not** confinement: `cd /tmp && rm -rf .` in a
-    /// single call still runs in `/tmp`. Neither this nor [`ShellPolicy`]
-    /// restricts file access; only an isolated executor does.
-    pub fn confine_workdir(mut self, confine: bool) -> Self {
-        self.confine_workdir = confine;
+    /// The reset applies only when a [`workdir`](Self::workdir) is set, and
+    /// only in persistent mode: a stateless shell starts every command in the
+    /// working directory anyway, so this setting has no effect there.
+    ///
+    /// The reset is a re-anchor, **not** confinement: `cd /tmp && rm -rf .`
+    /// in a single call still runs in `/tmp`. Neither this nor
+    /// [`ShellPolicy`] restricts file access; only an isolated executor does.
+    /// Upstream renamed `confine_workdir` to this (#10487) for that reason.
+    pub fn disable_workdir_reset_on_each_call(mut self, disable: bool) -> Self {
+        self.reset_workdir = !disable;
         self
+    }
+
+    /// The former name of
+    /// [`disable_workdir_reset_on_each_call`](Self::disable_workdir_reset_on_each_call),
+    /// with the flag the other way round: `confine_workdir(false)` is
+    /// `disable_workdir_reset_on_each_call(true)`. It never confined anything.
+    #[deprecated(
+        since = "0.17.0",
+        note = "renamed upstream (#10487): use `disable_workdir_reset_on_each_call(!confine)`"
+    )]
+    pub fn confine_workdir(self, confine: bool) -> Self {
+        self.disable_workdir_reset_on_each_call(!confine)
     }
 
     /// Add an environment variable for every command.
@@ -344,7 +361,7 @@ impl LocalShellToolBuilder {
             inner: Arc::new(Inner {
                 mode: self.mode,
                 workdir,
-                confine_workdir: self.confine_workdir,
+                reset_workdir: self.reset_workdir,
                 env,
                 policy: self.policy,
                 timeout: self.timeout,
@@ -362,7 +379,7 @@ impl LocalShellToolBuilder {
 struct Inner {
     mode: ShellMode,
     workdir: Option<PathBuf>,
-    confine_workdir: bool,
+    reset_workdir: bool,
     env: Option<HashMap<String, String>>,
     policy: ShellPolicy,
     timeout: Option<Duration>,
@@ -390,7 +407,7 @@ struct Inner {
 ///   and turning that off needs an explicit
 ///   [`acknowledge_unsafe`](LocalShellToolBuilder::acknowledge_unsafe).
 /// * [`ShellPolicy`] is a UX pre-filter that a model can trivially bypass.
-/// * [`confine_workdir`](LocalShellToolBuilder::confine_workdir) re-anchors
+/// * Unless [`disable_workdir_reset_on_each_call`](LocalShellToolBuilder::disable_workdir_reset_on_each_call) is set, re-anchors
 ///   each command; it does not confine file access.
 /// * By default commands inherit this process's environment, secrets
 ///   included; use [`clean_env`](LocalShellToolBuilder::clean_env) to stop
@@ -504,7 +521,7 @@ impl LocalShellTool {
         )
     }
 
-    /// Prefix a `cd` back into the working directory, when confinement is on.
+    /// Prefix a `cd` back into the working directory, unless the reset is disabled.
     /// If the `cd` fails (the directory was removed, say) the command does
     /// not run and the call reports a failure, rather than running in
     /// whatever directory the shell was left in. Neither form exits the
@@ -514,7 +531,7 @@ impl LocalShellTool {
             .inner
             .workdir
             .as_ref()
-            .filter(|_| self.inner.confine_workdir)
+            .filter(|_| self.inner.reset_workdir)
         else {
             return command.to_string();
         };
@@ -650,7 +667,7 @@ mod tests {
         let unconfined = LocalShellTool::builder()
             .shell("/bin/sh")
             .workdir("/srv")
-            .confine_workdir(false)
+            .disable_workdir_reset_on_each_call(true)
             .build()
             .unwrap();
         assert_eq!(unconfined.reanchor("ls"), "ls");

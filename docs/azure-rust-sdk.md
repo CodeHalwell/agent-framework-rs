@@ -1,13 +1,19 @@
 # Official Azure SDK for Rust crates, and what this port could use
 
 A review of what Microsoft actually ships for Rust, measured against what
-this port hand-rolls against Azure services. Re-checked **2026-11-30**
+this port hand-rolls against Azure services. Re-checked **2026-12-07**
 (first written 2026-11-02), with versions read from the crates.io API rather
 than from announcement posts, which lag.
 
-Since the 2026-11-16 check, **nothing has moved at all** — every stable
-line and every prerelease line is where it was a fortnight ago, so the pins
-in `Cargo.toml` are still current and no Azure dependency work is due.
+Since the 2026-11-30 check, **one thing has moved**: `azure_data_cosmos`
+**1.1.0 went stable on 2026-12-03**. It needs `azure_core` ^1.1.0 (the
+version pinned here) and has an MSRV of 1.88, equal to this workspace's
+`rust-version`, so nothing blocks taking it. Note for the adoption item
+below: account-key auth is its non-default `key_auth` feature (the defaults
+are `hmac_rust`, `reqwest` and `rustls`), so a `cosmos-sdk` feature here
+must enable `key_auth` to keep the key path. This workspace does not depend
+on `azure_data_cosmos` yet, so no pin changes; the adoption item stays open
+as maintenance, not as a defect.
 
 The one recorded blocker is still open, and still waiting on exactly the
 same thing:
@@ -15,14 +21,14 @@ same thing:
 - **`azure_core_opentelemetry` is still 1.0.0 stable.** The bridge that
   would carry the Azure SDK's *own* client spans needs `opentelemetry`
   0.32, which 1.1.0-beta.2 has and 1.0.0 stable (on 0.31) does not. The
-  last pass established that the item no longer waits on upstream deciding
-  to move, only on **1.1.0 going stable**. It has not: beta.2 is still the
-  tip. Adopting a prerelease Azure dependency is not this port's policy, so
-  the item stays open and the next pass should check the same single fact.
-- The prerelease lines are unchanged since the last pass: `azure_core`
-  1.2.0-beta.2, `azure_identity` and `azure_data_cosmos` 1.1.0-beta.2,
-  `azure_storage_blob` 1.2.0-beta.1, `azure_core_opentelemetry`
-  1.1.0-beta.2.
+  item waits only on **1.1.0 going stable**, and beta.2 is still the tip.
+  Adopting a prerelease Azure dependency is not this port's policy, so the
+  item stays open and the next pass should check the same single fact.
+- The other prerelease lines are unchanged: `azure_core` 1.2.0-beta.2,
+  `azure_identity` 1.1.0-beta.2, `azure_storage_blob` 1.2.0-beta.1,
+  `azure_core_opentelemetry` 1.1.0-beta.2. Key Vault moved to
+  1.1.0-beta.2/beta.3 prereleases (2026-11-19); this port uses no Key Vault
+  crate.
 
 Two placeholder lines were re-confirmed rather than assumed: Azure AI
 Search (`azure_search_documents`) is still `0.0.1`, last published
@@ -33,7 +39,7 @@ hand-rolled REST clients in `agent-framework-azure-ai-search` and
 `azure_ai_search` do not exist on crates.io at all.
 
 The Cosmos question settled by the 2026-11-16 check still holds:
-`azure_data_cosmos` 1.0.0's `ContainerClient` exposes `query_items`, which
+`azure_data_cosmos`'s `ContainerClient` (1.0.0 onwards) exposes `query_items`, which
 sends arbitrary Cosmos SQL with parameters. `VectorDistance(...)` is a
 server-side SQL function, not a client feature, so the crate covers the
 queries `vector_store.rs` issues — the `cosmos-sdk` feature sketched in the
@@ -55,9 +61,9 @@ Everything below is published from `github.com/Azure/azure-sdk-for-rust`.
 |---|---|---|---|
 | `azure_core` | **1.1.0** | `1.2.0-beta.2` | stable |
 | `azure_identity` | **1.0.0** | `1.1.0-beta.2` | stable |
-| `azure_data_cosmos` | **1.0.0** | `1.1.0-beta.2` | stable |
+| `azure_data_cosmos` | **1.1.0** | — | stable |
 | `azure_storage_blob` | **1.1.0** | `1.2.0-beta.1` | stable |
-| `azure_storage_queue` | 1.x | — | stable |
+| `azure_storage_queue` | **1.1.0** | — | stable |
 | `azure_core_opentelemetry` | **1.0.0** | `1.1.0-beta.2` | stable |
 | `azure_security_keyvault_secrets` | **1.0.1** | `1.1.0-beta.2` | stable |
 | `azure_messaging_eventhubs` | — | `0.16.0` | pre-1.0 |
@@ -67,8 +73,8 @@ against crates.io:
 
 - **Cosmos DB has shipped.** The announcement listed `azure_data_cosmos`
   under "what's coming next", expected sometime in 2026. It is now at
-  **1.0.0 stable** (with `1.1.0-beta.1` in flight), last published
-  2026-10-22, with ~2.7M downloads. Anything citing that post as evidence
+  **1.1.0 stable** (published 2026-12-03; 1.0.0 shipped in
+  October). Anything citing that post as evidence
   Cosmos is pre-GA is six months stale.
 - **`azure_core_opentelemetry` is stable** at **1.0.0**. The announcement
   mentioned it only in prose, without a version, and it was not in the
@@ -101,7 +107,7 @@ Foundry.
 |---|---|---|---|
 | `agent-framework-azure` | Azure OpenAI (Responses/Chat) | none for the data plane; `azure_core` + `azure_identity` for auth | Already uses both, behind the optional `entra-sdk` feature. Pins are current (`azure_core` 1.1, `azure_identity` 1.0). |
 | `agent-framework-foundry` | Azure AI Foundry | none (official); third-party only | Hand-rolled, correctly. |
-| `agent-framework-cosmos` | Cosmos DB NoSQL | **`azure_data_cosmos` 1.0.0** | The one real adoption candidate — see below. |
+| `agent-framework-cosmos` | Cosmos DB NoSQL | **`azure_data_cosmos` 1.1.0** | The one real adoption candidate — see below. |
 | `agent-framework-azure-ai-search` | Azure AI Search | placeholder only | Hand-rolled, correctly. |
 | `agent-framework-purview` | Purview | placeholder only | Hand-rolled, correctly. |
 | `agent-framework-copilotstudio` | Copilot Studio | none | Hand-rolled, correctly. |
@@ -114,7 +120,7 @@ Foundry.
 
 `agent-framework-cosmos` is 5,222 lines, and roughly **1,540 of them**
 (`client.rs` 1,164 + `auth.rs` 377) are REST plumbing and the HMAC-SHA256
-resource-token signing that `azure_data_cosmos` 1.0.0 now does: request
+resource-token signing that `azure_data_cosmos` (1.0.0 onwards) now does: request
 construction, continuation tokens, partition-key routing, throttling and
 the `master key` auth dance. The remaining ~3,700 lines are this port's own
 abstractions (`vector_store`, `chat_message_store`, `checkpoint_storage`)

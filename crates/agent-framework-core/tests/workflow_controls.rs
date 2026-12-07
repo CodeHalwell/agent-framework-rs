@@ -256,3 +256,102 @@ async fn other_agents_can_be_presented_as_users() {
         .collect();
     assert_eq!(roles, ["user", "user"]);
 }
+
+/// Keeps a per-run count in the instance and blocks on `gate` until
+/// released, so a test can hold one run open while starting another.
+struct ExclusiveCounting {
+    seen: AtomicUsize,
+    started: tokio::sync::Notify,
+    gate: tokio::sync::Notify,
+    shareable: bool,
+}
+
+#[async_trait]
+impl Executor for ExclusiveCounting {
+    fn id(&self) -> &str {
+        "count"
+    }
+    async fn execute(&self, _message: Value, ctx: WorkflowContext) -> Result<()> {
+        let n = self.seen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.started.notify_one();
+        self.gate.notified().await;
+        ctx.yield_output(json!(n)).await
+    }
+    async fn reset(&self) -> Result<()> {
+        self.seen.store(0, Ordering::SeqCst);
+        Ok(())
+    }
+    fn supports_concurrent_shared_execution(&self) -> bool {
+        self.shareable
+    }
+}
+
+fn exclusive_counting(shareable: bool) -> Arc<ExclusiveCounting> {
+    Arc::new(ExclusiveCounting {
+        seen: AtomicUsize::new(0),
+        started: tokio::sync::Notify::new(),
+        gate: tokio::sync::Notify::new(),
+        shareable,
+    })
+}
+
+/// Upstream #10406: an executor that cannot serve two runs at once must not
+/// have a second run reset its state while the first is still using it.
+#[tokio::test]
+async fn an_unshareable_executor_admits_one_run_at_a_time() {
+    let counting = exclusive_counting(false);
+    let workflow = WorkflowBuilder::new()
+        .add_executor(counting.clone())
+        .set_start("count")
+        .build()
+        .unwrap();
+
+    let first = workflow.run_stream(json!(null));
+    counting.started.notified().await;
+
+    // The first run is mid-flight: a second must be refused, by both entry
+    // points, without running (and so without resetting) anything.
+    let err = workflow.run(json!(null)).await.err().expect("refused");
+    assert!(
+        err.to_string().contains("'count'"),
+        "names the executor: {err}"
+    );
+    assert!(workflow.run_stream(json!(null)).into_run().await.is_err());
+    assert_eq!(
+        counting.seen.load(Ordering::SeqCst),
+        1,
+        "not reset by run B"
+    );
+
+    counting.gate.notify_one();
+    let first = first.into_run().await.unwrap();
+    assert_eq!(first.outputs(), [json!(1)]);
+
+    // The claim lasts as long as the run handle: a paused run may still be
+    // resumed through the same executors.
+    assert!(workflow.run(json!(null)).await.is_err());
+    drop(first);
+
+    let again = workflow.run_stream(json!(null));
+    counting.started.notified().await;
+    counting.gate.notify_one();
+    assert_eq!(again.into_run().await.unwrap().outputs(), [json!(1)]);
+}
+
+#[tokio::test]
+async fn shareable_executors_still_run_concurrently() {
+    let counting = exclusive_counting(true);
+    let workflow = WorkflowBuilder::new()
+        .add_executor(counting.clone())
+        .set_start("count")
+        .build()
+        .unwrap();
+    let first = workflow.run_stream(json!(null));
+    counting.started.notified().await;
+    let second = workflow.run_stream(json!(null));
+    counting.started.notified().await;
+    counting.gate.notify_one();
+    counting.gate.notify_one();
+    assert!(first.into_run().await.is_ok());
+    assert!(second.into_run().await.is_ok());
+}
