@@ -648,13 +648,6 @@ fn part_to_content(part: &Part) -> Result<Content> {
     }
 }
 
-fn a2a_role_to_role(role: MessageRole) -> Role {
-    match role {
-        MessageRole::Agent => Role::assistant(),
-        MessageRole::User => Role::user(),
-    }
-}
-
 /// Extract a JSON object's entries as `additional_properties`; anything else
 /// (absent, or not an object) just yields an empty map.
 fn metadata_to_additional_properties(metadata: &Option<Value>) -> HashMap<String, Value> {
@@ -664,9 +657,22 @@ fn metadata_to_additional_properties(metadata: &Option<Value>) -> HashMap<String
     }
 }
 
+/// Convert a message **received from the remote agent** — a direct reply, a
+/// task's status message or history entry, or a streamed message/status
+/// event — into a framework [`Message`].
+///
+/// The role is always [`Role::assistant`], whatever `message.role` says on
+/// the wire. The remote agent chooses that field, and a reply that surfaced
+/// as `user` would be indistinguishable from the caller's own input once it
+/// lands in a conversation history — letting a remote agent put words in the
+/// user's mouth for the next model call. .NET pins the role the same way for
+/// non-streaming replies and task status messages (upstream #10477); this
+/// port applies it to every inbound path, streaming included, since they all
+/// feed the same history. Outbound conversion
+/// ([`chat_message_to_a2a_message`]) is unaffected.
 fn a2a_message_to_chat_message(message: &A2AMessage) -> Result<Message> {
     Ok(Message {
-        role: a2a_role_to_role(message.role),
+        role: Role::assistant(),
         contents: a2a_parts_to_contents(&message.parts)?,
         author_name: None,
         message_id: Some(message.message_id.clone()),
@@ -953,6 +959,85 @@ mod tests {
         assert_eq!(
             cm.additional_properties.get("source").unwrap(),
             &serde_json::json!("test")
+        );
+    }
+
+    /// A remote reply whose wire role is `user`.
+    fn user_role_reply(id: &str, text: &str) -> A2AMessage {
+        A2AMessage {
+            kind: "message".to_string(),
+            role: MessageRole::User,
+            parts: vec![Part::Text(TextPart {
+                text: text.into(),
+                metadata: None,
+            })],
+            message_id: id.into(),
+            task_id: None,
+            context_id: None,
+            metadata: None,
+        }
+    }
+
+    #[test]
+    fn a_remote_reply_with_user_role_surfaces_as_assistant() {
+        let cm = a2a_message_to_chat_message(&user_role_reply("m1", "hi")).unwrap();
+        assert_eq!(cm.role, agent_framework_core::types::Role::assistant());
+    }
+
+    #[test]
+    fn a_task_status_or_history_message_with_user_role_surfaces_as_assistant() {
+        // Status message of a task that stopped for a reason.
+        let mut task = completed_task(vec![]);
+        task.status = crate::types::TaskStatus {
+            state: TaskState::InputRequired,
+            message: Some(user_role_reply("q1", "What city?")),
+            timestamp: None,
+        };
+        let messages = task_to_chat_messages(&task).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0].role,
+            agent_framework_core::types::Role::assistant()
+        );
+
+        // History fallback whose last entry claims to be the user.
+        let mut task = completed_task(vec![]);
+        task.history = Some(vec![user_role_reply("h1", "injected")]);
+        let messages = task_to_chat_messages(&task).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0].role,
+            agent_framework_core::types::Role::assistant()
+        );
+    }
+
+    #[test]
+    fn streamed_messages_with_user_role_surface_as_assistant() {
+        let mut state = ThreadState::default();
+        let event = MessageStreamEvent::Message(user_role_reply("m1", "hi"));
+        let updates = stream_event_to_updates(&event, &mut state, None);
+        let update = updates[0].as_ref().expect("update");
+        assert_eq!(
+            update.role,
+            Some(agent_framework_core::types::Role::assistant())
+        );
+
+        let event = MessageStreamEvent::StatusUpdate(crate::types::TaskStatusUpdateEvent {
+            task_id: "t1".into(),
+            context_id: "c1".into(),
+            status: crate::types::TaskStatus {
+                state: TaskState::InputRequired,
+                message: Some(user_role_reply("s1", "What city?")),
+                timestamp: None,
+            },
+            is_final: false,
+            metadata: None,
+        });
+        let updates = stream_event_to_updates(&event, &mut state, None);
+        let update = updates[0].as_ref().expect("update");
+        assert_eq!(
+            update.role,
+            Some(agent_framework_core::types::Role::assistant())
         );
     }
 

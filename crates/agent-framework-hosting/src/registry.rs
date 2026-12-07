@@ -273,8 +273,13 @@ impl AgentHost {
     /// `POST /v1/responses`. The router carries no state of its own beyond the
     /// registry and is freely nestable into a larger application.
     ///
+    /// Every response carries anti-framing headers (`X-Frame-Options: DENY`,
+    /// `Content-Security-Policy: frame-ancestors 'none'`) so the interactive
+    /// page cannot be embedded for clickjacking — see
+    /// [`crate::security::anti_framing_headers`].
+    ///
     /// Security middleware is **opt-in**: with no [`AgentHost::with_bearer_token`]
-    /// or [`AgentHost::with_allowed_hosts`] call, this returns exactly the
+    /// or [`AgentHost::with_allowed_hosts`] call, this returns the
     /// unauthenticated, unguarded router it always has (existing callers and
     /// tests are unaffected). Call those builders first — or use
     /// [`AgentHost::into_secure_router`] for a secure-by-default router — to
@@ -291,7 +296,17 @@ impl AgentHost {
         // multi-surface app (merged/nested OpenAI/A2A/AG-UI routers), apply
         // [`crate::security::HostingSecurity`] to the final composed router
         // instead — see that type's docs.
-        security.apply(crate::devui::router(self.into_state()))
+        //
+        // The anti-framing layer is added LAST so it is outermost: it also
+        // stamps the 401/403 responses produced by the bearer and host guards
+        // (upstream registers its anti-framing middleware last for the same
+        // reason, #10404). It is unconditional — unlike the guards it changes
+        // nothing a legitimate client relies on.
+        security
+            .apply(crate::devui::router(self.into_state()))
+            .layer(axum::middleware::from_fn(
+                crate::security::anti_framing_headers,
+            ))
     }
 
     /// [`AgentHost::into_router`], but secure by default: if

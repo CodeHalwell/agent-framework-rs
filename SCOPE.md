@@ -37,6 +37,7 @@ on one of them still needs checking against the Rust form.
 | `run(stream=...)` / `get_response(stream=...)` | Method pairs: `run` / `run_stream`, `get_response` / `get_streaming_response`. One function returning either a value or a stream on a runtime flag is not idiomatic Rust. |
 | Ollama's native API | `agent-framework-ollama` speaks Ollama's OpenAI-compatible endpoint and reuses `agent_framework_openai::convert`, so fixes to native fields (`images`, `keep_alive`, native tool-result shapes) do not apply. |
 | Anthropic `response_format` handling | Folded into the system prompt (the Messages API has no native field), so upstream's schema-mutation fixes cannot arise. |
+| `hosting-mcp`'s owner-scoped session key (`scoped_session_key`, a SHA-256 of owner and session id) | `agent-framework-hosting-mcp` puts the owner in an `owner` partition of `AgentSessionStoreKey`, which the store compares structurally; a call without an owner can never reach an owned session. Run errors always become the generic `is_error` result (core `Error` cannot carry an MCP protocol error, so upstream's `MCPError` pass-through has no analogue), content blocks carry no `_meta` (core content has no `additional_properties`), and a pause for a function call is inferred from a `FunctionCall` with no matching result, since Rust calls have no `user_input_request` flag. |
 | An injected SDK client must take precedence over connection settings (#9982 MongoDB, #9983 Postgres, #9985 Oracle, #9984 Claude, #9987 Azure OpenAI, #9991 Foundry embeddings, #9993 Qdrant, #9996 Cosmos, #9999 DocumentDB, #9969 Gemini, #9967 Bedrock, #9977 Redis) | Disjoint constructors. A store or client is built *either* from resolved settings (`from_env`, or an explicit endpoint/key) *or* from a client the caller already has (`from_client`) — never from both at once. Upstream's bug is that one constructor accepts both and silently preferred the settings; here there is no code path in which an injected client and a connection setting both apply and one has to win, so the series cannot arise. Settled deliberately in the 2026-11-23 pass rather than per-PR. |
 
 ## Not yet ported
@@ -80,30 +81,6 @@ from the roadmap, not from this file.
   support for either provider. The workflow has no request-cancellation API,
   so a pending computer call is cancelled from the reply instead
   (`{"call_id", "cancelled": true}` or `{"cancelled": true}`).
-- **Exposing agents and workflows as MCP tools** (`hosting-mcp`, upstream
-  from 2026-09-17): the inverse of what `agent-framework-mcp` does. That
-  crate is an MCP **client** (README calls it that) — it consumes remote
-  servers. Upstream's `hosting-mcp` converts the other way, and deliberately
-  owns no server lifecycle and picks no web framework: it is
-  `mcp_to_run(...)` (native MCP tool arguments to run arguments),
-  `mcp_from_run(...)` (an `AgentResponse` or `Message` to MCP
-  `ContentBlock`s), `AgentMCPTool(...)` and `WorkflowMCPTool(...)`
-  (generating the native `Tool` definition from an agent, or from a
-  workflow's start-executor input type, and keeping listing, parsing,
-  execution, result conversion and optional session persistence aligned).
-  None of that exists here, so an agent built with this port cannot be
-  served to an MCP client. The serving direction *has* been written once:
-  `agent-framework-claude`'s private `ToolServer` (`src/mcp.rs` —
-  `list`/`handle`/`call`) answers MCP JSON-RPC for the Claude CLI's `sdk`
-  server contract, and `examples/mcp/mcp_http_transport.rs` hand-rolls about
-  60 lines of axum as a test fixture. Neither is reusable, and the protocol
-  types a port would need are already public (`ContentBlock` and
-  `CallToolResult` in `agent-framework-mcp/src/protocol.rs`), so this is a
-  modest crate rather than new protocol work. Recorded as open in the
-  2026-11-23 pass, which is the first to notice it: the package landed
-  upstream in September and roughly nine passes since read the name
-  `hosting-mcp` as covered by `agent-framework-mcp`, which is the opposite
-  direction.
 - **NVIDIA NIM embeddings** (`nvidia`, upstream #8920): an embeddings-only
   client for NVIDIA's hosted NIM endpoint
   (`https://integrate.api.nvidia.com/v1`), which exposes an OpenAI-compatible
@@ -155,7 +132,7 @@ from the roadmap, not from this file.
   `AF_MONGODB_TEST_URL` and `AF_DOCUMENTDB_TEST_URL`, which CI does not
   start. The Redis vector store's live tests likewise need a Redis with
   Search and JSON (`AF_REDIS_SEARCH_TEST_URL`).
-- **Adopting `azure_data_cosmos`** (1.0.0 stable since 2026-10) behind an
+- **Adopting `azure_data_cosmos`** (stable since 2026-10; 1.1.0 since 2026-12-03) behind an
   optional feature, as `entra-sdk` does for credentials. Roughly 1,540 of
   `agent-framework-cosmos`'s 5,222 lines are the REST plumbing and
   resource-token signing the official client now does. Not a defect — the

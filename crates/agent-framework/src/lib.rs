@@ -13,6 +13,7 @@
 //! | `ollama` | [`agent_framework_ollama`] — Ollama (local/remote, OpenAI-compatible) | no |
 //! | `gemini` | [`agent_framework_gemini`] — Google Gemini `generateContent` API | no |
 //! | `mistral` | [`agent_framework_mistral`] — Mistral AI Chat Completions API | no |
+//! | `cohere` | [`agent_framework_cohere`] — Cohere multimodal embeddings (Cohere API and Microsoft Foundry) | no |
 //! | `foundry-local` | [`agent_framework_foundry_local`] — Microsoft Foundry Local (OpenAI-compatible localhost endpoint) | no |
 //! | `bedrock` | [`agent_framework_bedrock`] — AWS Bedrock Converse API (SigV4-signed) | no |
 //! | `github-copilot` | [`agent_framework_github_copilot`] — GitHub Copilot chat API | no |
@@ -23,6 +24,7 @@
 //! | `experimental-declarative-agents` | [`agent_framework_declarative`] — YAML/JSON agents & workflows (experimental) | no |
 //! | `hosting` | [`agent_framework_hosting`] — serve agents over HTTP (DevUI-style, A2A, AG-UI, OpenAI-compatible) | no |
 //! | `agui-client` | `agent_framework_hosting::agui::AgUiChatClient` — a chat client for remote AG-UI servers (implies `hosting`) | no |
+//! | `hosting-mcp` | [`agent_framework_hosting_mcp`] — expose agents and workflows as MCP tools from an app-owned MCP server | no |
 //! | `redis` | [`agent_framework_redis`] — Redis chat-message store & context provider | no |
 //! | `mem0` | [`agent_framework_mem0`] — Mem0 long-term memory provider | no |
 //! | `foundry` | [`agent_framework_foundry`] — Azure AI Foundry Responses API chat client + Prompt Agents | no |
@@ -88,6 +90,10 @@ pub use agent_framework_gemini as gemini;
 #[cfg(feature = "mistral")]
 pub use agent_framework_mistral as mistral;
 
+/// The Cohere embeddings provider (enable the `cohere` feature).
+#[cfg(feature = "cohere")]
+pub use agent_framework_cohere as cohere;
+
 /// The Microsoft Foundry Local provider (enable the `foundry-local` feature).
 #[cfg(feature = "foundry-local")]
 pub use agent_framework_foundry_local as foundry_local;
@@ -122,6 +128,10 @@ pub use agent_framework_declarative as declarative;
 /// HTTP hosting: DevUI-style, A2A, and OpenAI-compatible serving (enable the `hosting` feature).
 #[cfg(feature = "hosting")]
 pub use agent_framework_hosting as hosting;
+
+/// Agents and workflows exposed as MCP tools (enable the `hosting-mcp` feature).
+#[cfg(feature = "hosting-mcp")]
+pub use agent_framework_hosting_mcp as hosting_mcp;
 
 /// Redis-backed chat-message store and context provider (enable the `redis` feature).
 #[cfg(feature = "redis")]
@@ -200,6 +210,9 @@ pub mod prelude {
 
     #[cfg(feature = "mistral")]
     pub use agent_framework_mistral::{MistralChatClient, MistralEmbeddingClient};
+
+    #[cfg(feature = "cohere")]
+    pub use agent_framework_cohere::{CohereEmbeddingClient, CohereFoundryEmbeddingClient};
 
     #[cfg(feature = "foundry-local")]
     pub use agent_framework_foundry_local::FoundryLocalChatClient;

@@ -13,6 +13,7 @@ members = [
     "crates/agent-framework-claude",
     "crates/agent-framework-azure",
     "crates/agent-framework-mcp",
+    "crates/agent-framework-hosting-mcp",
     "crates/agent-framework-a2a",
     "crates/agent-framework-declarative",
     "crates/agent-framework-hosting",
@@ -20,6 +21,7 @@ members = [
     "crates/agent-framework-redis",
     "crates/agent-framework-mem0",
     "crates/agent-framework-foundry",
+    "crates/agent-framework-cohere",
     "crates/agent-framework-azure-ai-search",
     "crates/agent-framework-qdrant",
     "crates/agent-framework-postgres",
@@ -145,6 +147,7 @@ agent-framework-github-copilot = { path = "crates/agent-framework-github-copilot
 agent-framework-claude = { path = "crates/agent-framework-claude", version = "0.16.0" }
 agent-framework-azure = { path = "crates/agent-framework-azure", version = "0.16.0" }
 agent-framework-mcp = { path = "crates/agent-framework-mcp", version = "0.16.0" }
+agent-framework-hosting-mcp = { path = "crates/agent-framework-hosting-mcp", version = "0.16.0" }
 agent-framework-a2a = { path = "crates/agent-framework-a2a", version = "0.16.0" }
 agent-framework-declarative = { path = "crates/agent-framework-declarative", version = "0.16.0" }
 agent-framework-hosting = { path = "crates/agent-framework-hosting", version = "0.16.0" }
@@ -152,6 +155,7 @@ agent-framework-foundry-hosting = { path = "crates/agent-framework-foundry-hosti
 agent-framework-redis = { path = "crates/agent-framework-redis", version = "0.16.0" }
 agent-framework-mem0 = { path = "crates/agent-framework-mem0", version = "0.16.0" }
 agent-framework-foundry = { path = "crates/agent-framework-foundry", version = "0.16.0" }
+agent-framework-cohere = { path = "crates/agent-framework-cohere", version = "0.16.0" }
 agent-framework-azure-ai-search = { path = "crates/agent-framework-azure-ai-search", version = "0.16.0" }
 agent-framework-qdrant = { path = "crates/agent-framework-qdrant", version = "0.16.0" }
 agent-framework-postgres = { path = "crates/agent-framework-postgres", version = "0.16.0" }

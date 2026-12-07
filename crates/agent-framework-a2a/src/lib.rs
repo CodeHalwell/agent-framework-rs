@@ -116,12 +116,21 @@
 //!   `.well-known` discovery path — [`A2AClient::from_card`] never performs
 //!   it, preserving that constructor's "no discovery call is ever made"
 //!   contract.
+//! - **Agent-card URLs are validated before use** (upstream .NET #10477): a
+//!   card's `url` is adopted as the JSON-RPC endpoint only if it is absolute,
+//!   `https` (unless [`A2AClient::allow_insecure_http`]) and, when
+//!   [`A2AClient::with_allowed_hosts`] was configured, on an allowed host;
+//!   and the HTTP client never follows redirects. Both keep the client's
+//!   auth headers from being steered elsewhere by a card or a `3xx`. Remote
+//!   replies always surface as [`Role::assistant`](agent_framework_core::types::Role::assistant),
+//!   whatever role the remote put on the wire.
 //! - **Not implemented**: the *serving* side of any of the above
 //!   (`agent-framework-hosting`'s A2A router doesn't expose push
 //!   notification config, resubscribe, or an extended card endpoint) — this
 //!   crate is a client only, matching its scope.
 
 pub mod agent;
+mod card_policy;
 pub mod client;
 pub mod protocol;
 pub mod types;
@@ -136,16 +145,35 @@ pub use types::{
     TaskPushNotificationConfig, TaskState, TaskStatus, TaskStatusUpdateEvent, TextPart,
 };
 
-/// This crate's HTTP client, sending the framework `User-Agent`
-/// ([`agent_framework_core::user_agent::user_agent`]) so providers can
-/// attribute the traffic. A static ASCII token cannot fail to become a
-/// header; the fallback only keeps this infallible.
-pub(crate) fn http_client() -> reqwest::Client {
+/// The builder every HTTP client in this crate starts from: the framework
+/// `User-Agent` ([`agent_framework_core::user_agent::user_agent`]) so
+/// providers can attribute the traffic, and **no automatic redirects**.
+///
+/// Redirects are off because every request carries the client's configured
+/// auth headers, and the agent-card URL checks (see the `card_policy` module)
+/// only vet where the *card* points: a remote that answered with a `3xx`
+/// would otherwise steer those credentials to a host nobody validated.
+/// Upstream .NET's default A2A `HttpClient` disables redirects for the same
+/// reason (#10477). A redirect now surfaces as an HTTP error naming the
+/// status. (reqwest keeps no cookie store unless asked, matching upstream's
+/// `UseCookies = false`.)
+pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(agent_framework_core::user_agent::user_agent(
             env!("CARGO_PKG_NAME"),
             env!("CARGO_PKG_VERSION"),
         ))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .redirect(reqwest::redirect::Policy::none())
+}
+
+/// This crate's default HTTP client, from [`http_client_builder`]. A static
+/// ASCII token cannot fail to become a header; the fallback only keeps this
+/// infallible — and still refuses redirects, which is the part that matters.
+pub(crate) fn http_client() -> reqwest::Client {
+    http_client_builder().build().unwrap_or_else(|_| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default()
+    })
 }

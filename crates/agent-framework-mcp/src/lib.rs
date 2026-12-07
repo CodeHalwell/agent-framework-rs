@@ -145,7 +145,7 @@ mod transport;
 
 pub use client::{McpClient, McpProtocolMode};
 pub use protocol::{
-    CallToolResult, ContentBlock, GetPromptResult, Implementation, InitializeResult,
+    error_codes, CallToolResult, ContentBlock, GetPromptResult, Implementation, InitializeResult,
     ListPromptsResult, ListToolsResult, PromptArgument, PromptDescriptor, PromptMessage,
     ReadResourceResult, ResourceContents, RpcError, ToolDescriptor, COMPATIBLE_PROTOCOL_VERSIONS,
     PROTOCOL_VERSION,

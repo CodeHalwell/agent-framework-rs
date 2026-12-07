@@ -206,7 +206,7 @@ async fn chat_completions(
                                     calls.push(&update.contents);
                                 }
                                 Err(e) => {
-                                    let _ = tx.send(stream_error(&e.to_string())).await;
+                                    let _ = tx.send(stream_error(&e)).await;
                                     return;
                                 }
                             }
@@ -247,7 +247,7 @@ async fn chat_completions(
                             .await;
                     }
                     Err(e) => {
-                        let _ = tx.send(stream_error(&e.to_string())).await;
+                        let _ = tx.send(stream_error(&e)).await;
                     }
                 }
             };
@@ -263,7 +263,7 @@ async fn chat_completions(
     } else {
         let response = match state.agent.run(messages, None).await {
             Ok(r) => r,
-            Err(e) => return error_response(e.to_string()),
+            Err(e) => return error_response(&e),
         };
         Json(completion_object(
             &response, &id, created, &model, input_len,
@@ -445,22 +445,32 @@ fn chunk_with_raw_reason(
 }
 
 /// An in-band error frame for a failure that occurs after streaming began.
-fn stream_error(message: &str) -> Value {
+///
+/// The client gets a generic message; the error itself is logged
+/// server-side (in full only with sensitive-data logging on), as DevUI,
+/// AG-UI and A2A hosting do. Provider errors can carry request bodies,
+/// endpoints or credentials-adjacent detail that a remote caller has no
+/// business seeing.
+fn stream_error(err: &agent_framework_core::error::Error) -> Value {
+    let message = crate::devui::log_run_failure("chat.completions stream", None, err);
     json!({
         "error": {
-            "message": format!("Agent execution failed: {message}"),
+            "message": message,
             "type": "server_error",
             "code": null,
         }
     })
 }
 
-fn error_response(message: String) -> Response {
+/// A 500 for a failed run, with the same generic message as
+/// [`stream_error`].
+fn error_response(err: &agent_framework_core::error::Error) -> Response {
+    let message = crate::devui::log_run_failure("chat.completions", None, err);
     (
         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
         Json(json!({
             "error": {
-                "message": format!("Agent execution failed: {message}"),
+                "message": message,
                 "type": "server_error",
                 "code": null,
             }

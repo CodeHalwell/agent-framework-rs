@@ -91,7 +91,8 @@ Studio.
 | `custom_chat_client` | Implementing `ChatClient` for your own backend, and what that owes its callers | offline |
 | `openai_responses` | OpenAI Responses API + `conversation_id` (`previous_response_id`) reuse | `OPENAI_API_KEY` |
 | `openai_embeddings` | `OpenAIEmbeddingClient`: batch text embeddings + cosine similarity (same trait: Azure/Ollama/Mistral) | `OPENAI_API_KEY` |
-| `foundry_embeddings` | `FoundryEmbeddingClient`: Foundry embeddings from a **project** endpoint (derived `/openai/v1` route) or a Models inference endpoint | `FOUNDRY_PROJECT_ENDPOINT` (or `FOUNDRY_MODELS_ENDPOINT`) + `FOUNDRY_EMBEDDING_MODEL` |
+| `foundry_embeddings` | `FoundryEmbeddingClient`: Foundry text embeddings from a **project** endpoint or a Models endpoint, both on the resource's `/openai/v1` route | `FOUNDRY_PROJECT_ENDPOINT` (or `FOUNDRY_MODELS_ENDPOINT`) + `FOUNDRY_EMBEDDING_MODEL` |
+| `cohere_embeddings` | `CohereEmbeddingClient` / `CohereFoundryEmbeddingClient`: text, image and combined text-and-image embeddings in one vector space | `COHERE_API_KEY` or `COHERE_FOUNDRY_RESOURCE` + `COHERE_EMBEDDING_MODEL` (skips gracefully) |
 | `openai_compatible_endpoint` | `OpenAIChatCompletionClient` against any OpenAI-Chat-compatible server (llama.cpp, Ollama, vLLM, ...) | `OPENAI_BASE_URL` |
 | `anthropic` | The Anthropic (Claude) Messages API client | `ANTHROPIC_API_KEY` |
 | `anthropic_hosted_tools` | Anthropic hosted web-search / code-execution tools (server-side, no local wiring) | `ANTHROPIC_API_KEY` (skips gracefully) |
@@ -180,6 +181,7 @@ AG-UI surfaces, all nestable into one app.
 | `a2a_server` | `A2ARouter`: agent card + JSON-RPC `message/send` / `tasks/get` / `tasks/cancel` | offline (canned fallback; `OPENAI_API_KEY` optional) |
 | `streaming_sse` | Real token streaming end to end: canned streaming agent + in-process SSE client | offline (self-terminating) |
 | `hosting_security` | `HostingSecurity`: bearer-token auth and the anti-DNS-rebinding `Host` allowlist | offline (self-terminating) |
+| `hosting_mcp_agent` | `AgentMcpTool`: an agent exposed as an MCP tool from an app-owned JSON-RPC endpoint, called by the MCP HTTP client | offline (self-terminating) |
 
 ## Memory (`memory/`)
 

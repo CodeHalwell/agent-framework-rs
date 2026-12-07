@@ -1,16 +1,18 @@
 //! Security middleware for the DevUI-style router: a local-access guard (an
 //! anti-DNS-rebinding `Host`-header allowlist plus a cross-site check on
-//! state-changing requests) and optional bearer-token auth.
+//! state-changing requests), optional bearer-token auth, and the
+//! unconditional anti-framing headers ([`anti_framing_headers`]).
 //!
 //! Both are **opt-in**, wired through [`crate::AgentHost::with_allowed_hosts`]
 //! and [`crate::AgentHost::with_bearer_token`]; [`crate::AgentHost::into_router`]
-//! applies a layer only when the corresponding config was set, so the default
-//! (unconfigured) router is byte-for-byte unchanged. See
+//! applies a guard only when the corresponding config was set, so the default
+//! (unconfigured) router admits every request it always has. See
 //! [`crate::AgentHost::into_secure_router`] for a secure-by-default entry point
 //! that fills in the host allowlist automatically.
 //!
 //! Mirrors the upstream Python DevUI server's `host_header` middleware and
-//! `auth_enabled` bearer check (UPSTREAM_DRIFT.md §14).
+//! `auth_enabled` bearer check (UPSTREAM_DRIFT.md §14), and its
+//! `anti_framing_middleware` (upstream #10404).
 
 use std::sync::Arc;
 
@@ -371,6 +373,56 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
+/// The `Content-Security-Policy` directive that forbids every ancestor from
+/// framing the response.
+pub const FRAME_ANCESTORS_NONE_POLICY: &str = "frame-ancestors 'none'";
+
+/// Anti-framing (clickjacking) headers for the DevUI surface: sets
+/// `X-Frame-Options: DENY` and appends `Content-Security-Policy:
+/// frame-ancestors 'none'`.
+///
+/// DevUI serves an interactive page at `/` and `/ui` that can drive the
+/// hosted agents; a hostile site that embeds it in an invisible `<iframe>`
+/// could trick a user into clicking through it. Both headers are sent because
+/// `frame-ancestors` is the modern control and `X-Frame-Options` covers
+/// browsers that predate it — mirroring upstream's Python `_server.py`
+/// `anti_framing_middleware` and .NET `DevUIAccessControlMiddleware`
+/// (upstream #10404).
+///
+/// The CSP is **appended**, never overwritten: browsers enforce every
+/// `Content-Security-Policy` header on a response independently, so a policy
+/// a route already set keeps applying alongside this one. An identical
+/// `frame-ancestors 'none'` header is not duplicated. `X-Frame-Options` is
+/// overwritten (it is a single-valued header and `DENY` is the strictest
+/// value).
+///
+/// [`crate::AgentHost::into_router`] applies this as the **outermost** layer —
+/// outside the bearer and host guards — so 401/403 rejections carry the
+/// headers too, matching upstream registering it last ("so it also covers
+/// responses rejected by the Host, auth, and CORS middleware").
+pub async fn anti_framing_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    add_anti_framing_headers(response.headers_mut());
+    response
+}
+
+fn add_anti_framing_headers(headers: &mut header::HeaderMap) {
+    let already_present = headers
+        .get_all(header::CONTENT_SECURITY_POLICY)
+        .iter()
+        .any(|v| v.as_bytes() == FRAME_ANCESTORS_NONE_POLICY.as_bytes());
+    if !already_present {
+        headers.append(
+            header::CONTENT_SECURITY_POLICY,
+            header::HeaderValue::from_static(FRAME_ANCESTORS_NONE_POLICY),
+        );
+    }
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("DENY"),
+    );
+}
+
 /// A reusable hosting-security layer for a **composed** router.
 ///
 /// [`crate::AgentHost::into_router`] applies its bearer/host middleware only to
@@ -484,6 +536,28 @@ mod tests {
         assert_eq!(strip_port("[::1]:"), "[::1]:");
         assert_eq!(strip_port("[::1"), "[::1");
         assert_eq!(strip_port("::1"), "::1");
+    }
+
+    #[test]
+    fn anti_framing_appends_csp_without_clobbering_and_does_not_duplicate() {
+        let mut headers = header::HeaderMap::new();
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            header::HeaderValue::from_static("default-src 'self'"),
+        );
+        headers.insert(
+            header::X_FRAME_OPTIONS,
+            header::HeaderValue::from_static("SAMEORIGIN"),
+        );
+        add_anti_framing_headers(&mut headers);
+        add_anti_framing_headers(&mut headers);
+        let csp: Vec<_> = headers
+            .get_all(header::CONTENT_SECURITY_POLICY)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(csp, vec!["default-src 'self'", FRAME_ANCESTORS_NONE_POLICY]);
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
     }
 
     #[test]

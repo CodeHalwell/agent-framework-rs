@@ -173,6 +173,30 @@ impl Executor for WorkflowExecutor {
         &self.id
     }
 
+    /// A child that admits one run at a time makes this node exclusive too,
+    /// so the parent admits one run at a time and [`reset`](Self::reset) may
+    /// safely discard child runs a dropped parent left paused.
+    fn supports_concurrent_shared_execution(&self) -> bool {
+        !self.child.is_exclusive()
+    }
+
+    /// Discard child executions left paused by an earlier parent run that was
+    /// dropped rather than resumed. Each holds its child run, and with it the
+    /// child's claim when the child is exclusive, which would otherwise refuse
+    /// every later invocation.
+    ///
+    /// Only done for an exclusive child. A shareable child's paused runs may
+    /// belong to another parent run still in flight, and are keyed by a
+    /// per-invocation id, so they are left alone.
+    async fn reset(&self) -> Result<()> {
+        if self.child.is_exclusive() {
+            let mut state = self.state.lock().unwrap();
+            state.runs.clear();
+            state.request_map.clear();
+        }
+        Ok(())
+    }
+
     async fn execute(&self, message: Value, ctx: WorkflowContext) -> Result<()> {
         // A response to a previously-forwarded request?
         if let Some(resp) = RequestResponse::from_message(&message) {

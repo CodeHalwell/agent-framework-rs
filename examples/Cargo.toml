@@ -134,6 +134,10 @@ name = "foundry_embeddings"
 path = "providers/foundry_embeddings.rs"
 
 [[example]]
+name = "cohere_embeddings"
+path = "providers/cohere_embeddings.rs"
+
+[[example]]
 name = "anthropic"
 path = "providers/anthropic.rs"
 
@@ -416,6 +420,10 @@ path = "providers/custom_chat_client.rs"
 [[example]]
 name = "hosting_security"
 path = "hosting/hosting_security.rs"
+
+[[example]]
+name = "hosting_mcp_agent"
+path = "hosting/hosting_mcp_agent.rs"
 
 [[example]]
 name = "mcp_http_transport"

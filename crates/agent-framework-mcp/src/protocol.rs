@@ -74,10 +74,34 @@ pub struct RpcError {
     pub data: Option<Value>,
 }
 
+impl RpcError {
+    /// An error with `code` and `message` and no `data`.
+    pub fn new(code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+}
+
 impl std::fmt::Display for RpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "MCP error {}: {}", self.code, self.message)
     }
+}
+
+impl std::error::Error for RpcError {}
+
+/// Standard JSON-RPC 2.0 error codes used by MCP.
+pub mod error_codes {
+    /// The method does not exist or is not available.
+    pub const METHOD_NOT_FOUND: i64 = -32601;
+    /// Invalid method parameter(s), e.g. an unknown tool or invalid tool
+    /// arguments.
+    pub const INVALID_PARAMS: i64 = -32602;
+    /// Internal JSON-RPC error.
+    pub const INTERNAL_ERROR: i64 = -32603;
 }
 
 /// A parsed incoming JSON-RPC message, classified by shape.
@@ -178,25 +202,28 @@ impl InitializeResult {
 }
 
 /// A tool descriptor as returned by `tools/list`.
-#[derive(Debug, Clone, Deserialize)]
+///
+/// Serializes to the MCP wire shape (`inputSchema`, `outputSchema`, ...),
+/// omitting absent optional fields, so a server can return it as is.
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolDescriptor {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default = "empty_object_schema")]
     pub input_schema: Value,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<Value>,
     /// The tool's `execution` hints, notably `taskSupport`
     /// (`"forbidden"` / `"optional"` / `"required"`). Kept raw: only
     /// [`Self::requires_tasks`] reads it.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<Value>,
     /// The tool's `annotations` (`ToolAnnotations` hints such as
     /// `openWorldHint`), kept raw. Hints, not policy: with the `fides`
     /// feature, [`crate::security`] maps them restriction-only.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotations: Option<Value>,
 }
 
@@ -221,13 +248,13 @@ fn empty_object_schema() -> Value {
     json!({ "type": "object", "properties": {} })
 }
 
-/// One page of `tools/list` results.
-#[derive(Debug, Clone, Default, Deserialize)]
+/// One page of `tools/list` results. Serializes to the MCP wire shape.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListToolsResult {
     #[serde(default)]
     pub tools: Vec<ToolDescriptor>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
 }
 
@@ -427,6 +454,30 @@ impl CallToolResult {
         }
     }
 
+    /// The result's MCP wire shape, as a server sends it:
+    /// `{"content": [...], "isError"?, "structuredContent"?, "_meta"?}`.
+    ///
+    /// `isError` is present only when `true`; `structuredContent` and
+    /// `_meta` only when set. Each block is serialized with
+    /// [`ContentBlock::to_json`].
+    pub fn to_wire_json(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "content".to_string(),
+            Value::Array(self.content.iter().map(ContentBlock::to_json).collect()),
+        );
+        if self.is_error {
+            obj.insert("isError".to_string(), Value::Bool(true));
+        }
+        if let Some(structured) = &self.structured_content {
+            obj.insert("structuredContent".to_string(), structured.clone());
+        }
+        if let Some(meta) = &self.meta {
+            obj.insert("_meta".to_string(), meta.clone());
+        }
+        Value::Object(obj)
+    }
+
     /// Map the result's content into a single JSON value for handing back to
     /// a model, independent of whether it was an error:
     ///
@@ -600,6 +651,61 @@ mod tests {
         assert_eq!(req["id"], 7);
         assert_eq!(req["method"], "tools/call");
         assert_eq!(req["params"]["name"], "echo");
+    }
+
+    #[test]
+    fn tool_descriptor_and_list_serialize_to_wire_shape() {
+        let list = ListToolsResult {
+            tools: vec![ToolDescriptor {
+                name: "echo".into(),
+                description: Some("Echo".into()),
+                input_schema: json!({"type": "object"}),
+                output_schema: None,
+                execution: None,
+                annotations: None,
+            }],
+            next_cursor: None,
+        };
+        let wire = serde_json::to_value(&list).unwrap();
+        assert_eq!(
+            wire,
+            json!({"tools": [{"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}}]})
+        );
+        let back: ListToolsResult = serde_json::from_value(wire).unwrap();
+        assert_eq!(back.tools[0].name, "echo");
+    }
+
+    #[test]
+    fn call_tool_result_wire_json_round_trips() {
+        let ok = CallToolResult {
+            content: vec![ContentBlock::Text("hi".into())],
+            ..Default::default()
+        };
+        assert_eq!(
+            ok.to_wire_json(),
+            json!({"content": [{"type": "text", "text": "hi"}]})
+        );
+        let err = CallToolResult {
+            content: vec![],
+            is_error: true,
+            structured_content: Some(json!({"a": 1})),
+            meta: Some(json!({"k": "v"})),
+        };
+        let wire = err.to_wire_json();
+        assert_eq!(
+            wire,
+            json!({"content": [], "isError": true, "structuredContent": {"a": 1}, "_meta": {"k": "v"}})
+        );
+        let back = CallToolResult::from_value(&wire);
+        assert!(back.is_error);
+        assert_eq!(back.meta, Some(json!({"k": "v"})));
+    }
+
+    #[test]
+    fn rpc_error_is_an_error() {
+        let e: Box<dyn std::error::Error> =
+            Box::new(RpcError::new(error_codes::INVALID_PARAMS, "bad"));
+        assert_eq!(e.to_string(), "MCP error -32602: bad");
     }
 
     #[test]

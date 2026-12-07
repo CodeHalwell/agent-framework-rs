@@ -47,6 +47,25 @@ pub trait Executor: Send + Sync {
         Ok(())
     }
 
+    /// Whether this one instance may serve two runs of its workflow at the
+    /// same time (upstream `SupportsConcurrentSharedExecution`). Default
+    /// `true`: an executor that keeps no per-run state in `self` is safe to
+    /// share, and most executors here keep their state in the run (shared
+    /// state, checkpoints) rather than in the instance.
+    ///
+    /// Return `false` from an executor that keeps per-run state in interior
+    /// mutability. A workflow containing one then admits a single run at a
+    /// time: starting a second while the first is alive — including one
+    /// paused awaiting external input — fails with [`Error::Workflow`]
+    /// instead of letting the second run's [`reset`](Executor::reset) wipe
+    /// state the first is still using. The first run's claim ends when its
+    /// [`WorkflowRun`](super::WorkflowRun) is dropped.
+    ///
+    /// [`Error::Workflow`]: crate::error::Error::Workflow
+    fn supports_concurrent_shared_execution(&self) -> bool {
+        true
+    }
+
     /// The message types this executor accepts, sends and yields (upstream
     /// `DescribeProtocol`). Payloads here are JSON, so types are names the
     /// workflow's author chooses (or JSON type names). The default accepts
