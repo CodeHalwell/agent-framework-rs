@@ -22,7 +22,7 @@ Use Rust 1.88 or newer. This example uses OpenAI, which is enabled by default.
 ```sh
 cargo new hello-agent
 cd hello-agent
-cargo add agent-framework@0.16
+cargo add agent-framework@0.17
 cargo add tokio@1 --features macros,rt-multi-thread
 ```
 

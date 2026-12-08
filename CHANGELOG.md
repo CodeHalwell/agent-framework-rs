@@ -7,6 +7,8 @@ may break APIs).
 
 ## [Unreleased]
 
+## [0.17.0] — 2026-12-08
+
 Upstream drift from `f8ade3e9` to `619153ce` (2026-12-07), three weeks and
 145 commits, read from `microsoft/agent-framework` directly. Recorded in
 [`docs/drift/2026-12-07-619153ce.md`](docs/drift/2026-12-07-619153ce.md),
@@ -72,6 +74,11 @@ with the Azure SDK for Rust re-check in
   the assistant role.
 - `LocalShellToolBuilder::confine_workdir` is deprecated in favour of
   `disable_workdir_reset_on_each_call` (flag inverted; upstream #10487).
+
+### Documentation
+
+- The README, which is also every crate's crates.io page, is rewritten as a
+  shorter introduction with a quick start, and gains a banner (#68, #69).
 
 ## [0.16.0] — 2026-11-30
 
