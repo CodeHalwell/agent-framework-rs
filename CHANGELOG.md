@@ -7,7 +7,7 @@ may break APIs).
 
 ## [Unreleased]
 
-## [0.17.0] — 2026-12-07
+## [0.17.0] — 2026-12-08
 
 Upstream drift from `f8ade3e9` to `619153ce` (2026-12-07), three weeks and
 145 commits, read from `microsoft/agent-framework` directly. Recorded in
