@@ -7,6 +7,21 @@ may break APIs).
 
 ## [Unreleased]
 
+Upstream drift from `619153ce` to `bbde7d6d` (2026-12-11), four days and 32
+commits (Python 1.27.0, .NET 1.29.0). Recorded in
+[`docs/drift/2026-12-11-bbde7d6d.md`](docs/drift/2026-12-11-bbde7d6d.md).
+
+### Fixed
+
+- A named `Agent` now stamps its name on each model reply as it arrives,
+  beneath the tool loop, so the assistant tool-call message the loop
+  resends matches the one the history replays next turn and a provider's
+  automatic prompt cache can reuse the prefix (upstream .NET #10674).
+  Previously the name was added only at the end of the run.
+- `AgUiChatClient` sends `state` and `forwardedProps` as `null` when unset
+  instead of leaving them out, so servers validating the protocol's
+  required `RunAgentInput` fields accept the request (upstream #10407).
+
 ## [0.17.0] — 2026-12-08
 
 Upstream drift from `f8ade3e9` to `619153ce` (2026-12-07), three weeks and

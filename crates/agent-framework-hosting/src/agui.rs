@@ -1424,8 +1424,11 @@ fn result_content(fr: &FunctionResultContent) -> String {
 /// `["run_id"]`). Unknown fields are ignored.
 ///
 /// It also serializes, as the request body the `agui-client` feature's
-/// `AgUiChatClient` posts: camelCase, unset optional fields left out, the
-/// list fields always present.
+/// `AgUiChatClient` posts: camelCase, with every field the protocol's
+/// `RunAgentInput` requires always present — `tools` and `context` as lists
+/// (empty when unset), `state` and `forwardedProps` as `null` when unset —
+/// so strict servers validating the schema accept it. Only the optional
+/// `availableInterrupts` and `resume` are left out when unset.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RunAgentInput {
@@ -1441,13 +1444,13 @@ pub struct RunAgentInput {
     /// their calls round-trip back to the browser (see module docs).
     pub tools: Vec<Value>,
     /// Shared state. Ignored without a snapshot store; with one, overlaid
-    /// on the thread's stored state (see module docs).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// on the thread's stored state (see module docs). Serialized as `null`
+    /// when unset: the protocol requires the field.
     pub state: Option<Value>,
     /// Contextual objects (accepted and ignored).
     pub context: Vec<Value>,
-    /// Extra forwarded properties (accepted and ignored).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Extra forwarded properties (accepted and ignored). Serialized as
+    /// `null` when unset: the protocol requires the field.
     pub forwarded_props: Option<Value>,
     /// Interrupt descriptors the client can resume from (accepted and
     /// ignored by the router).

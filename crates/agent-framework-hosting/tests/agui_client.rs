@@ -459,6 +459,44 @@ async fn request_body_uses_the_protocol_shape() {
     );
 }
 
+/// Upstream #10407: the protocol's `RunAgentInput` requires `state`,
+/// `tools`, `context` and `forwardedProps`, and strict servers reject a body
+/// without them. Unset, they go as `null` / `[]` rather than being left out;
+/// nothing is invented for them.
+#[tokio::test]
+async fn required_run_input_fields_are_present_when_unset() {
+    let (url, recorded) = scripted(StatusCode::OK, OK_RUN).await;
+    let client = AgUiChatClient::new(url);
+    client
+        .get_response(vec![Message::user("hi")], ChatOptions::default())
+        .await
+        .unwrap();
+
+    let body = recorded.bodies.lock().unwrap()[0].clone();
+    let obj = body.as_object().unwrap();
+    for field in [
+        "threadId",
+        "runId",
+        "messages",
+        "state",
+        "tools",
+        "context",
+        "forwardedProps",
+    ] {
+        assert!(
+            obj.contains_key(field),
+            "missing required `{field}`: {body}"
+        );
+    }
+    assert_eq!(body["state"], Value::Null);
+    assert_eq!(body["forwardedProps"], Value::Null);
+    assert_eq!(body["tools"], json!([]));
+    assert_eq!(body["context"], json!([]));
+    // Optional fields stay out when unset.
+    assert!(!obj.contains_key("availableInterrupts"), "{body}");
+    assert!(!obj.contains_key("resume"), "{body}");
+}
+
 #[tokio::test]
 async fn http_error_status_fails_the_request() {
     let (url, _) = scripted(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").await;

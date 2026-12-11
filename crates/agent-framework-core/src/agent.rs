@@ -1191,6 +1191,68 @@ impl Agent {
     }
 }
 
+/// Normalizes each model reply as it arrives so that messages the tool loop
+/// resends within a run match the ones the history replays on later runs,
+/// keeping a provider's automatic prompt-cache prefix reusable. Port of
+/// .NET's internal `PromptCachePreservingChatClient` (upstream #10674).
+///
+/// Today its one normalization is the agent's name: a named [`Agent`] stamps
+/// `author_name` on its response at the end of the run, but by then the
+/// function-invocation loop has already resent the assistant tool-call
+/// message without it. Chat Completions serializes the name as `name`, so
+/// the next turn's request diverged right after the previous user message
+/// and missed the cache. Sitting beneath the loop (and the per-call history
+/// observer), this stamps the name on every reply message and streaming
+/// update that has none; an existing name is never overwritten. The
+/// end-of-run stamping stays as a fallback for messages the loop creates
+/// itself (tool results).
+struct PromptCachePreservingChatClient {
+    inner: Arc<dyn ChatClient>,
+    author_name: String,
+}
+
+#[async_trait]
+impl ChatClient for PromptCachePreservingChatClient {
+    async fn get_response(
+        &self,
+        messages: Vec<Message>,
+        options: ChatOptions,
+    ) -> Result<crate::types::ChatResponse> {
+        let mut response = self.inner.get_response(messages, options).await?;
+        for m in &mut response.messages {
+            if m.author_name.is_none() {
+                m.author_name = Some(self.author_name.clone());
+            }
+        }
+        Ok(response)
+    }
+
+    async fn get_streaming_response(
+        &self,
+        messages: Vec<Message>,
+        options: ChatOptions,
+    ) -> Result<crate::client::ChatStream> {
+        let stream = self.inner.get_streaming_response(messages, options).await?;
+        let name = self.author_name.clone();
+        Ok(Box::pin(stream.map(move |update| {
+            update.map(|mut u| {
+                if u.author_name.is_none() {
+                    u.author_name = Some(name.clone());
+                }
+                u
+            })
+        })))
+    }
+
+    fn model(&self) -> Option<&str> {
+        self.inner.model()
+    }
+
+    fn service_url(&self) -> Option<&str> {
+        self.inner.service_url()
+    }
+}
+
 /// One run's per-model-call history persistence; see
 /// [`AgentBuilder::require_per_service_call_history_persistence`].
 struct PerCallHistory {
@@ -1734,10 +1796,20 @@ impl AgentBuilder {
         if self.chat_options.model.is_none() {
             self.chat_options.model = self.client.model().map(str::to_string);
         }
+        // A named agent stamps its name on each model reply as it arrives,
+        // beneath the tool loop, so the loop resends the same messages the
+        // history later replays (see `PromptCachePreservingChatClient`).
+        let raw: Arc<dyn ChatClient> = match &self.name {
+            Some(name) => Arc::new(PromptCachePreservingChatClient {
+                inner: self.client,
+                author_name: name.clone(),
+            }),
+            None => self.client,
+        };
         // Wrap the raw client in `FunctionInvokingChatClient` now that all
         // builder-collected function middleware is known.
-        let mut invoking = FunctionInvokingChatClient::new(self.client)
-            .with_function_middleware(self.function_middleware);
+        let mut invoking =
+            FunctionInvokingChatClient::new(raw).with_function_middleware(self.function_middleware);
         // Without an explicit config the agent span follows the same rule
         // the tool spans already do — `FunctionInvokingChatClient::new`
         // reads `ENABLE_SENSITIVE_DATA` — so one environment flag governs
