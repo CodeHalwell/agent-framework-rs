@@ -459,6 +459,69 @@ async fn request_body_uses_the_protocol_shape() {
     );
 }
 
+/// Upstream #10407: with no state, tools or forwarded properties, the body
+/// still carries every field the protocol's `RunAgentInput` requires, so a
+/// strict server validates it.
+#[tokio::test]
+async fn request_body_carries_the_required_fields_when_nothing_is_set() {
+    let (url, recorded) = scripted(StatusCode::OK, OK_RUN).await;
+    let client = AgUiChatClient::new(url);
+    client
+        .get_response(vec![Message::user("Hello")], ChatOptions::default())
+        .await
+        .unwrap();
+
+    let body = recorded.bodies.lock().unwrap()[0].clone();
+    let body = body.as_object().unwrap();
+    for field in [
+        "threadId",
+        "runId",
+        "messages",
+        "tools",
+        "context",
+        "state",
+        "forwardedProps",
+    ] {
+        assert!(body.contains_key(field), "{field} missing from {body:?}");
+    }
+    assert_eq!(body["state"], Value::Null);
+    assert_eq!(body["forwardedProps"], Value::Null);
+    assert_eq!(body["tools"], json!([]));
+    assert_eq!(body["context"], json!([]));
+    // Optional fields stay out.
+    assert!(!body.contains_key("availableInterrupts"));
+    assert!(!body.contains_key("resume"));
+}
+
+/// Upstream #10403: a rejected run surfaces its status without echoing the
+/// response body, which can carry anything the server put there.
+#[tokio::test]
+async fn http_error_keeps_the_status_and_not_the_body() {
+    for status in [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+        let (url, _) = scripted(status, "{\"error\":\"secret-detail\"}").await;
+        let client = AgUiChatClient::new(url);
+        let err = client
+            .get_response(vec![Message::user("hi")], ChatOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), Some(status.as_u16()), "{err}");
+        assert!(!err.to_string().contains("secret-detail"), "{err}");
+
+        let err = client
+            .get_streaming_response(vec![Message::user("hi")], ChatOptions::default())
+            .await
+            .err()
+            .expect("streaming fails too");
+        assert_eq!(err.status(), Some(status.as_u16()), "{err}");
+        assert!(!err.to_string().contains("secret-detail"), "{err}");
+    }
+}
+
 #[tokio::test]
 async fn http_error_status_fails_the_request() {
     let (url, _) = scripted(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").await;

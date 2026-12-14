@@ -7,7 +7,7 @@ was already satisfied, and what does not apply here. Every item recorded as
 landed was verified (full workspace build, `cargo test`, clippy
 `--all-targets` and rustfmt, all green) before commit.
 
-**Current upstream baseline: `619153ce` (2026-12-07).**
+**Current upstream baseline: `b9385bb7` (2026-12-12).**
 
 > The 2026-12-07 pass read `microsoft/agent-framework` itself (a blobless
 > clone over the session's anonymous git proxy), closing the gap left by the
@@ -37,6 +37,7 @@ unchanged baseline takes the same SHA plus a short suffix.
 
 | File | Pass |
 |---|---|
+| [`2026-12-14-b9385bb7`](2026-12-14-b9385bb7.md) | Post-`619153ce` drift (one week, 42 commits): prompt-cache prefix for named agents, AG-UI client request and error fixes; the Foundry Hosting RC assessed and queued, with three confirmed hosting security gaps + Azure-ecosystem review (checked against `b9385bb7`, 2026-12-14) |
 | [`2026-12-07-619153ce`](2026-12-07-619153ce.md) | Post-`f8ade3e9` drift against real upstream (three weeks, 145 commits): `hosting-mcp` ported, Foundry embeddings on `/openai/v1` + Cohere, A2A card checks and message-only hosting, workflow run claim + Azure-ecosystem review (checked against `619153ce`, 2026-12-07) |
 | [`2026-11-30-f8ade3e9-round-2`](2026-11-30-f8ade3e9-round-2.md) | The queue: FIDES MCP labels, shell program resolution, bounded MCP reads, plus the fixes from an unmerged 2026-11-09 branch, and the PR #66 review round (same upstream baseline, `f8ade3e9`) |
 | [`2026-11-23-f8ade3e9`](2026-11-23-f8ade3e9.md) | Post-`e2f52bc5` drift (2 days, 6 commits, no Python change) + a package-level cross-check of all 44 upstream packages, which found `hosting-mcp` unported since September + Azure-ecosystem review (checked against `f8ade3e9`, 2026-11-17) |

@@ -1736,8 +1736,18 @@ impl AgentBuilder {
         }
         // Wrap the raw client in `FunctionInvokingChatClient` now that all
         // builder-collected function middleware is known.
-        let mut invoking = FunctionInvokingChatClient::new(self.client)
-            .with_function_middleware(self.function_middleware);
+        // A named agent's name goes on each model response as it arrives,
+        // below the loop, so the assistant messages the loop resends match
+        // the ones history replays next turn (see `PromptCachePreserving`).
+        let raw: Arc<dyn ChatClient> = match &self.name {
+            Some(name) => Arc::new(PromptCachePreserving {
+                inner: self.client,
+                name: name.clone(),
+            }),
+            None => self.client,
+        };
+        let mut invoking =
+            FunctionInvokingChatClient::new(raw).with_function_middleware(self.function_middleware);
         // Without an explicit config the agent span follows the same rule
         // the tool spans already do — `FunctionInvokingChatClient::new`
         // reads `ENABLE_SENSITIVE_DATA` — so one environment flag governs
@@ -1763,6 +1773,66 @@ impl AgentBuilder {
             observability,
             per_service_call_history: self.per_service_call_history,
         }
+    }
+}
+
+/// Sets a named agent's `author_name` on each model response as it arrives,
+/// beneath the function-invocation loop (.NET's
+/// `PromptCachePreservingChatClient`, #10674).
+///
+/// The agent stamps its name on the run's messages when the run ends. By
+/// then the loop has already resent the assistant tool-call messages of
+/// earlier iterations without it, while history replays them with the name
+/// on the next turn. Providers that serialize the name (Chat Completions'
+/// `name` field) then see a request that diverges right after the previous
+/// user message, and automatic prefix caching cannot reuse the cache.
+/// Per-call history persistence also stores the reply before the run ends.
+/// An existing `author_name` is never overwritten; the end-of-run stamp
+/// stays as the fallback for messages this layer never sees.
+struct PromptCachePreserving {
+    inner: Arc<dyn ChatClient>,
+    name: String,
+}
+
+#[async_trait]
+impl ChatClient for PromptCachePreserving {
+    async fn get_response(
+        &self,
+        messages: Vec<Message>,
+        options: ChatOptions,
+    ) -> Result<ChatResponse> {
+        let mut response = self.inner.get_response(messages, options).await?;
+        for m in &mut response.messages {
+            if m.author_name.is_none() {
+                m.author_name = Some(self.name.clone());
+            }
+        }
+        Ok(response)
+    }
+
+    async fn get_streaming_response(
+        &self,
+        messages: Vec<Message>,
+        options: ChatOptions,
+    ) -> Result<crate::client::ChatStream> {
+        let stream = self.inner.get_streaming_response(messages, options).await?;
+        let name = self.name.clone();
+        Ok(Box::pin(stream.map(move |update| {
+            update.map(|mut u| {
+                if u.author_name.is_none() {
+                    u.author_name = Some(name.clone());
+                }
+                u
+            })
+        })))
+    }
+
+    fn model(&self) -> Option<&str> {
+        self.inner.model()
+    }
+
+    fn service_url(&self) -> Option<&str> {
+        self.inner.service_url()
     }
 }
 

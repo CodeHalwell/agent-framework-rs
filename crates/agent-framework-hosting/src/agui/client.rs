@@ -2008,10 +2008,13 @@ impl AgUiChatClient {
             })?;
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
+            // The body is neither read nor echoed: it can be unbounded and
+            // can carry whatever the server put in a rejection. The status is
+            // what a caller acts on (upstream #10403).
+            drop(response);
             return Err(Error::service_status(
                 status.as_u16(),
-                format!("AG-UI server returned {status}: {body}"),
+                format!("AG-UI server returned {status}"),
                 None,
             ));
         }

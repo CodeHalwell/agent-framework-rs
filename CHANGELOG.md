@@ -7,6 +7,23 @@ may break APIs).
 
 ## [Unreleased]
 
+Upstream drift from `619153ce` to `b9385bb7` (2026-12-12), recorded in
+[`docs/drift/2026-12-14-b9385bb7.md`](docs/drift/2026-12-14-b9385bb7.md).
+
+### Fixed
+
+- A named `Agent` now stamps its name on each model response inside the
+  tool loop, not only at the end of the run. The messages the loop resends
+  then match what history replays next turn, so providers' prompt-cache
+  prefixes survive (upstream .NET #10674).
+- `AgUiChatClient` always sends `state` and `forwardedProps` (as `null`
+  when unset), which the AG-UI `RunAgentInput` schema requires (#10407).
+
+### Security
+
+- `AgUiChatClient` no longer reads or echoes a rejected run's response
+  body into the error; the error carries the HTTP status only (#10403).
+
 ## [0.17.0] — 2026-12-08
 
 Upstream drift from `f8ade3e9` to `619153ce` (2026-12-07), three weeks and
