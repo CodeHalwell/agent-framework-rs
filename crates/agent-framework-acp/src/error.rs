@@ -182,6 +182,10 @@ pub enum AcpError {
     /// have, or close it before loading or resuming it again.
     #[error("session {0} is already open on this client")]
     SessionAlreadyOpen(String),
+    /// The session has been closed. Its handles can no longer act on it,
+    /// even once it is loaded or resumed again: use the new handle.
+    #[error("session {0} is closed")]
+    SessionClosed(String),
     /// The client has been shut down.
     #[error("the client has been shut down")]
     ShutDown,

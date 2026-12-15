@@ -415,6 +415,16 @@ impl AcpSession {
         self.client.inner.broker.log(&self.shared.id)
     }
 
+    /// Refuse to act through a closed handle: the same id may since have
+    /// been loaded or resumed, and is no longer this handle's to change.
+    fn ensure_open(&self) -> Result<()> {
+        self.client.inner.ensure_open()?;
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return Err(AcpError::SessionClosed(self.shared.id.clone()));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn apply(&self, config: &SessionConfig) -> Result<()> {
         if let Some(mode) = &config.mode {
             self.select_mode(mode).await?;
@@ -430,7 +440,8 @@ impl AcpSession {
     /// (or offers no choice), and with [`AcpError::SelectionNotApplied`] if
     /// it accepts but reports something else. If the request is interrupted
     /// the session refuses prompts until a selection succeeds. Selections
-    /// on a session, from any of its handles, run one at a time.
+    /// on a session, from any of its handles, run one at a time. Once the
+    /// session is closed they fail with [`AcpError::SessionClosed`].
     pub async fn select_model(&self, model: &str) -> Result<()> {
         self.select(SelectionKind::Model, model).await
     }
@@ -442,10 +453,11 @@ impl AcpSession {
 
     async fn select(&self, kind: SelectionKind, requested: &str) -> Result<()> {
         let inner = &self.client.inner;
-        inner.ensure_open()?;
+        self.ensure_open()?;
         // One at a time: what one selection's answer confirms is then what
         // the agent has, with no other request outstanding to change it.
         let _one_at_a_time = self.shared.selecting.lock().await;
+        self.ensure_open()?;
         let found = lock(&self.shared.state).catalog(kind);
         let Some((catalog, via)) = found else {
             return Err(AcpError::UnsupportedSelection {
@@ -547,10 +559,7 @@ impl AcpSession {
     /// Send a prompt and stream the turn. One turn runs at a time.
     pub async fn prompt(&self, prompt: Vec<ContentBlock>) -> Result<PromptTurn> {
         let inner = self.client.inner.clone();
-        inner.ensure_open()?;
-        if self.shared.closed.load(Ordering::SeqCst) {
-            return Err(AcpError::Protocol("the session is closed".into()));
-        }
+        self.ensure_open()?;
         {
             let state = lock(&self.shared.state);
             for selection in [&state.mode, &state.model] {
@@ -607,8 +616,12 @@ impl AcpSession {
     /// Cancel the running turn (`session/cancel`) and answer its pending
     /// permission requests `cancelled`. The turn ends when the agent
     /// replies, normally with [`StopReason::Cancelled`].
+    ///
+    /// Does nothing once the session is closed: closing it answered its
+    /// permission requests, and its id may since belong to a session
+    /// loaded or resumed again.
     pub async fn cancel(&self) -> Result<()> {
-        cancel(&self.client.inner, &self.shared.id).await
+        cancel(&self.client.inner, &self.shared).await
     }
 
     /// Close the session (`session/close`, where the agent supports it).
@@ -617,11 +630,14 @@ impl AcpSession {
     }
 }
 
-async fn cancel(inner: &ClientInner, session_id: &str) -> Result<()> {
-    inner.broker.cancel_session(session_id);
+async fn cancel(inner: &ClientInner, shared: &SessionShared) -> Result<()> {
+    if shared.closed.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    inner.broker.cancel_session(&shared.id);
     inner
         .rpc
-        .notify("session/cancel", json!({"sessionId": session_id}))
+        .notify("session/cancel", json!({"sessionId": shared.id}))
         .await
 }
 
@@ -681,7 +697,7 @@ impl PromptTurn {
     pub async fn cancel(&mut self) -> Result<()> {
         // Marked once sent: if this call is let go of first, dropping the
         // turn still cancels it.
-        cancel(&self.inner, &self.shared.id).await?;
+        cancel(&self.inner, &self.shared).await?;
         self.cancel_sent = true;
         Ok(())
     }
@@ -711,7 +727,7 @@ impl PromptTurn {
     }
 
     fn send_cancel(&mut self) {
-        if self.cancel_sent {
+        if self.cancel_sent || self.shared.closed.load(Ordering::SeqCst) {
             return;
         }
         self.cancel_sent = true;
@@ -858,7 +874,11 @@ impl Drop for PromptTurn {
             }
             return;
         };
-        self.inner.broker.cancel_session(&self.shared.id);
+        // A closed session's id is not this turn's to cancel any more.
+        let closed = self.shared.closed.load(Ordering::SeqCst);
+        if !closed {
+            self.inner.broker.cancel_session(&self.shared.id);
+        }
         if self.inner.rpc.is_closed() {
             return;
         }
@@ -870,7 +890,7 @@ impl Drop for PromptTurn {
         runtime.spawn(drain_abandoned_turn(
             self.inner.clone(),
             self.shared.id.clone(),
-            !self.cancel_sent,
+            !self.cancel_sent && !closed,
             cancel_write,
             events,
             response,

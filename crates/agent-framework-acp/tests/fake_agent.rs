@@ -785,6 +785,58 @@ async fn selections_on_one_session_run_one_at_a_time() {
 }
 
 #[tokio::test]
+async fn a_closed_handle_cannot_act_on_the_session_reopened_under_its_id() {
+    let dir = workspace("stale-handle");
+    let client = connect(&["slow"], Host::new(PermissionDecision::AllowOnce)).await;
+    let old = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let id = old.id().to_string();
+    old.close().await.unwrap();
+    let (new, _) = client
+        .load_session(&id, SessionConfig::new(&dir))
+        .await
+        .unwrap();
+    new.select_model("fake-deep").await.unwrap();
+    for refused in [
+        old.select_model("fake-fast").await.unwrap_err(),
+        old.prompt_text("quick").await.map(|_| ()).unwrap_err(),
+    ] {
+        assert!(
+            matches!(&refused, AcpError::SessionClosed(closed) if *closed == id),
+            "{refused}"
+        );
+    }
+    let (events, _) = new
+        .prompt_text("quick check")
+        .await
+        .unwrap()
+        .collect_all()
+        .await
+        .unwrap();
+    assert!(
+        text_of(&events).contains("[fake-deep]"),
+        "{}",
+        text_of(&events)
+    );
+    // The old handle's cancel does not reach the new session's turn.
+    let mut turn = new.prompt_text("held").await.unwrap();
+    old.cancel().await.unwrap();
+    let ended = tokio::time::timeout(Duration::from_millis(500), async {
+        while turn.next().await.is_some() {}
+    })
+    .await;
+    assert!(
+        ended.is_err(),
+        "the turn was cancelled through the old handle"
+    );
+    turn.cancel().await.unwrap();
+    assert_eq!(
+        turn.finish().await.unwrap().stop_reason,
+        StopReason::Cancelled
+    );
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
 async fn one_turn_at_a_time() {
     let dir = workspace("one-turn");
     let client = connect(&["slow"], Host::new(PermissionDecision::AllowOnce)).await;
