@@ -557,6 +557,48 @@ async fn an_abandoned_selection_leaves_the_session_refusing_prompts() {
 }
 
 #[tokio::test]
+async fn an_open_session_is_not_loaded_or_resumed_over_itself() {
+    let dir = workspace("reopen");
+    let client = connect(&[], Host::new(PermissionDecision::AllowOnce)).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let id = session.id().to_string();
+    let loaded = client
+        .load_session(&id, SessionConfig::new(&dir))
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    let resumed = client
+        .resume_session(&id, SessionConfig::new(&dir))
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    for refused in [loaded, resumed] {
+        assert!(
+            matches!(&refused, AcpError::SessionAlreadyOpen(open) if *open == id),
+            "{refused}"
+        );
+    }
+    // The open handle still gets its own updates.
+    let (events, outcome) = session
+        .prompt_text("still routed")
+        .await
+        .unwrap()
+        .collect_all()
+        .await
+        .unwrap();
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+    assert!(text_of(&events).contains("still routed"));
+    // Closed, it can be loaded again.
+    session.close().await.unwrap();
+    let (again, _) = client
+        .load_session(&id, SessionConfig::new(&dir))
+        .await
+        .unwrap();
+    assert_eq!(again.id(), id);
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
 async fn one_turn_at_a_time() {
     let dir = workspace("one-turn");
     let client = connect(&["slow"], Host::new(PermissionDecision::AllowOnce)).await;

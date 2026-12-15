@@ -178,6 +178,10 @@ pub enum AcpError {
     /// The session already has a prompt turn running.
     #[error("the session already has a prompt turn in progress")]
     TurnInProgress,
+    /// The session is already open on this client. Use the handle you
+    /// have, or close it before loading or resuming it again.
+    #[error("session {0} is already open on this client")]
+    SessionAlreadyOpen(String),
     /// The client has been shut down.
     #[error("the client has been shut down")]
     ShutDown,

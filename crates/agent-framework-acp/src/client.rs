@@ -422,7 +422,7 @@ impl AcpClient {
             .session_id
             .clone()
             .ok_or_else(|| AcpError::Protocol("session/new returned no sessionId".into()))?;
-        let shared = self.inner.routes.register(&id, false);
+        let shared = self.inner.routes.register(&id, false)?;
         shared.apply_setup(&setup);
         let session = AcpSession::new(shared, self.clone());
         if let Err(error) = session.apply(&config).await {
@@ -435,7 +435,10 @@ impl AcpClient {
     /// Load an earlier session (`session/load`). The agent replays its
     /// history first; those events are returned, each marked
     /// [`replayed`](SessionEvent::replayed), and their tool calls are
-    /// recorded as finished so none can be approved or run again.
+    /// recorded as finished so none can be approved or run again. A session
+    /// already open on this client is refused with
+    /// [`AcpError::SessionAlreadyOpen`], as by
+    /// [`resume_session`](Self::resume_session).
     pub async fn load_session(
         &self,
         session_id: &str,
@@ -446,7 +449,7 @@ impl AcpClient {
             return Err(AcpError::CapabilityMissing("session/load"));
         }
         let params = setup_params(Some(session_id), &config)?;
-        let shared = self.inner.routes.register(session_id, true);
+        let shared = self.inner.routes.register(session_id, true)?;
         let result = self
             .inner
             .rpc
@@ -489,7 +492,7 @@ impl AcpClient {
             return Err(AcpError::CapabilityMissing("session/resume"));
         }
         let params = setup_params(Some(session_id), &config)?;
-        let shared = self.inner.routes.register(session_id, false);
+        let shared = self.inner.routes.register(session_id, false)?;
         let value = match self
             .inner
             .rpc
@@ -600,17 +603,23 @@ fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Routes {
-    pub fn register(&self, id: &str, replaying: bool) -> Arc<SessionShared> {
+    /// Route `id`'s updates to a new session. Refused while `id` is open:
+    /// replacing it would take the updates away from its handles, and a
+    /// second handle would get a turn guard of its own.
+    pub fn register(&self, id: &str, replaying: bool) -> Result<Arc<SessionShared>> {
+        let mut sessions = lock(&self.sessions);
+        if sessions.contains_key(id) {
+            return Err(AcpError::SessionAlreadyOpen(id.to_string()));
+        }
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(SessionShared::new(id.to_string(), tx, rx, replaying));
-        let mut sessions = lock(&self.sessions);
         if let Some(held) = lock(&self.orphans).remove(id) {
             for event in held {
                 let _ = shared.tx.send(event);
             }
         }
         sessions.insert(id.to_string(), shared.clone());
-        shared
+        Ok(shared)
     }
 
     pub fn unregister(&self, id: &str) {
