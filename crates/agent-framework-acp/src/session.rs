@@ -11,6 +11,7 @@ use futures::{Stream, StreamExt};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, Mutex, OwnedMutexGuard};
+use tokio::task::JoinHandle;
 use tokio::time::Sleep;
 
 use crate::client::{AcpClient, ClientInner};
@@ -330,7 +331,7 @@ pub(crate) async fn close_shared(inner: &ClientInner, shared: &SessionShared) ->
     } else {
         CloseOutcome::NotSupported
     };
-    inner.routes.unregister(&shared.id);
+    inner.routes.unregister(shared);
     outcome
 }
 
@@ -571,6 +572,7 @@ impl AcpSession {
             cancel_deadline: None,
             timed_out: false,
             cancel_sent: false,
+            cancel_write: None,
             done: false,
         })
     }
@@ -626,6 +628,8 @@ pub struct PromptTurn {
     cancel_deadline: Option<Pin<Box<Sleep>>>,
     timed_out: bool,
     cancel_sent: bool,
+    /// A `session/cancel` sent on a deadline, while it is being written.
+    cancel_write: Option<JoinHandle<()>>,
     done: bool,
 }
 
@@ -687,10 +691,22 @@ impl PromptTurn {
         self.inner.broker.cancel_session(&self.shared.id);
         let inner = self.inner.clone();
         let id = self.shared.id.clone();
-        tokio::spawn(async move {
+        self.cancel_write = Some(tokio::spawn(async move {
             let notify = inner.rpc.notify("session/cancel", json!({"sessionId": id}));
             let _ = tokio::time::timeout(inner.timeouts.cancel_grace, notify).await;
-        });
+        }));
+    }
+
+    /// Take the answer if it has come.
+    fn poll_response(&mut self, cx: &mut Context<'_>) {
+        if let Some(rx) = self.response.as_mut() {
+            if let Poll::Ready(received) = Pin::new(rx).poll(cx) {
+                self.response = None;
+                self.deadline = None;
+                self.cancel_deadline = None;
+                self.outcome = Some(self.settle(received));
+            }
+        }
     }
 
     fn settle(
@@ -734,7 +750,10 @@ impl Stream for PromptTurn {
             if this.done {
                 return Poll::Ready(None);
             }
-            // Deadlines before updates, so an agent that never stops
+            // The answer first: a turn the agent finished in time is not
+            // timed out because its reader was slow to take the updates.
+            this.poll_response(cx);
+            // Then deadlines, before updates, so an agent that never stops
             // sending cannot outrun them.
             if this.outcome.is_none() {
                 if let Some(deadline) = this.deadline.as_mut() {
@@ -768,18 +787,11 @@ impl Stream for PromptTurn {
                     Poll::Pending => {}
                 }
             }
-            // Everything sent before the answer has been yielded.
+            // Everything sent before the answer has been yielded: the
+            // answer was routed after it.
             if this.outcome.is_some() {
                 this.done = true;
                 return Poll::Ready(None);
-            }
-            if let Some(rx) = this.response.as_mut() {
-                if let Poll::Ready(received) = Pin::new(rx).poll(cx) {
-                    this.response = None;
-                    this.cancel_deadline = None;
-                    this.outcome = Some(this.settle(received));
-                    continue;
-                }
             }
             return Poll::Pending;
         }
@@ -788,8 +800,24 @@ impl Stream for PromptTurn {
 
 impl Drop for PromptTurn {
     fn drop(&mut self) {
-        // Answered: the session is free once the guard goes.
+        let cancel_write = self
+            .cancel_write
+            .take()
+            .filter(|write| !write.is_finished());
         let Some(response) = self.response.take() else {
+            // Answered: the session is free once the guard goes, or once a
+            // cancel still being written has gone, so it cannot reach the
+            // next turn.
+            if let (Some(write), Some(events), Ok(runtime)) = (
+                cancel_write,
+                self.events.take(),
+                tokio::runtime::Handle::try_current(),
+            ) {
+                runtime.spawn(async move {
+                    let _ = write.await;
+                    drop(events);
+                });
+            }
             return;
         };
         self.inner.broker.cancel_session(&self.shared.id);
@@ -805,6 +833,7 @@ impl Drop for PromptTurn {
             self.inner.clone(),
             self.shared.id.clone(),
             !self.cancel_sent,
+            cancel_write,
             events,
             response,
         ));
@@ -817,6 +846,7 @@ async fn drain_abandoned_turn(
     inner: Arc<ClientInner>,
     session_id: String,
     send_cancel: bool,
+    cancel_write: Option<JoinHandle<()>>,
     mut events: OwnedMutexGuard<mpsc::UnboundedReceiver<SessionEvent>>,
     mut response: oneshot::Receiver<std::result::Result<Value, RpcError>>,
 ) {
@@ -844,4 +874,8 @@ async fn drain_abandoned_turn(
     }
     // Updates sent before the answer were routed before it resolved.
     while events.try_recv().is_ok() {}
+    // A cancel sent on a deadline goes before the next turn's prompt.
+    if let Some(write) = cancel_write {
+        let _ = write.await;
+    }
 }

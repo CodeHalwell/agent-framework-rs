@@ -422,13 +422,14 @@ impl AcpClient {
             .session_id
             .clone()
             .ok_or_else(|| AcpError::Protocol("session/new returned no sessionId".into()))?;
-        let shared = self.inner.routes.register(&id, false)?;
-        shared.apply_setup(&setup);
-        let session = AcpSession::new(shared, self.clone());
+        let opening = Opening::new(&self.inner, self.inner.routes.register(&id, Setup::New)?);
+        opening.shared.apply_setup(&setup);
+        let session = AcpSession::new(opening.shared.clone(), self.clone());
         if let Err(error) = session.apply(&config).await {
             let _ = session.close().await;
             return Err(error);
         }
+        opening.finish();
         Ok(session)
     }
 
@@ -449,20 +450,18 @@ impl AcpClient {
             return Err(AcpError::CapabilityMissing("session/load"));
         }
         let params = setup_params(Some(session_id), &config)?;
-        let shared = self.inner.routes.register(session_id, true)?;
+        let opening = Opening::new(
+            &self.inner,
+            self.inner.routes.register(session_id, Setup::Load)?,
+        );
+        let shared = opening.shared.clone();
         let result = self
             .inner
             .rpc
             .request("session/load", params, Some(self.inner.timeouts.request))
             .await;
         shared.replaying.store(false, Ordering::SeqCst);
-        let value = match result {
-            Ok(value) => value,
-            Err(error) => {
-                self.inner.routes.unregister(session_id);
-                return Err(self.inner.explain(error));
-            }
-        };
+        let value = result.map_err(|error| self.inner.explain(error))?;
         if let Ok(setup) = serde_json::from_value::<SessionSetup>(value) {
             shared.apply_setup(&setup);
         }
@@ -478,6 +477,7 @@ impl AcpClient {
             let _ = session.close().await;
             return Err(error);
         }
+        opening.finish();
         Ok((session, replayed))
     }
 
@@ -492,27 +492,25 @@ impl AcpClient {
             return Err(AcpError::CapabilityMissing("session/resume"));
         }
         let params = setup_params(Some(session_id), &config)?;
-        let shared = self.inner.routes.register(session_id, false)?;
-        let value = match self
+        let opening = Opening::new(
+            &self.inner,
+            self.inner.routes.register(session_id, Setup::Resume)?,
+        );
+        let value = self
             .inner
             .rpc
             .request("session/resume", params, Some(self.inner.timeouts.request))
             .await
-        {
-            Ok(value) => value,
-            Err(error) => {
-                self.inner.routes.unregister(session_id);
-                return Err(self.inner.explain(error));
-            }
-        };
+            .map_err(|error| self.inner.explain(error))?;
         if let Ok(setup) = serde_json::from_value::<SessionSetup>(value) {
-            shared.apply_setup(&setup);
+            opening.shared.apply_setup(&setup);
         }
-        let session = AcpSession::new(shared, self.clone());
+        let session = AcpSession::new(opening.shared.clone(), self.clone());
         if let Err(error) = session.apply(&config).await {
             let _ = session.close().await;
             return Err(error);
         }
+        opening.finish();
         Ok(session)
     }
 
@@ -566,6 +564,43 @@ impl AcpClient {
     }
 }
 
+/// A session registered while it is being opened. Unless
+/// [`finish`](Self::finish)ed, dropping it (the setup failed, or the caller
+/// let go of the call) takes the registration away again, so the id can be
+/// loaded or resumed later. The agent may still have the session open; it
+/// goes when the agent is shut down.
+struct Opening<'a> {
+    inner: &'a ClientInner,
+    shared: Arc<SessionShared>,
+    finished: bool,
+}
+
+impl<'a> Opening<'a> {
+    fn new(inner: &'a ClientInner, shared: Arc<SessionShared>) -> Self {
+        Self {
+            inner,
+            shared,
+            finished: false,
+        }
+    }
+
+    fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.shared.closed.store(true, Ordering::SeqCst);
+        self.shared.replaying.store(false, Ordering::SeqCst);
+        self.inner.broker.cancel_session(&self.shared.id);
+        self.inner.routes.unregister(&self.shared);
+    }
+}
+
 fn absolute(path: &Path) -> Result<PathBuf> {
     std::path::absolute(path)
         .map_err(|e| AcpError::Protocol(format!("cannot make {} absolute: {e}", path.display())))
@@ -602,18 +637,37 @@ fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// How a session is being opened.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Setup {
+    New,
+    Load,
+    Resume,
+}
+
 impl Routes {
     /// Route `id`'s updates to a new session. Refused while `id` is open:
     /// replacing it would take the updates away from its handles, and a
     /// second handle would get a turn guard of its own.
-    pub fn register(&self, id: &str, replaying: bool) -> Result<Arc<SessionShared>> {
+    ///
+    /// Updates held for an unregistered `id` go to a new session (the
+    /// agent may stream before answering `session/new`). A loaded or
+    /// resumed session is registered before it is asked for, so anything
+    /// held for it is left over from an earlier one and is dropped.
+    pub fn register(&self, id: &str, setup: Setup) -> Result<Arc<SessionShared>> {
         let mut sessions = lock(&self.sessions);
         if sessions.contains_key(id) {
             return Err(AcpError::SessionAlreadyOpen(id.to_string()));
         }
         let (tx, rx) = mpsc::unbounded_channel();
-        let shared = Arc::new(SessionShared::new(id.to_string(), tx, rx, replaying));
-        if let Some(held) = lock(&self.orphans).remove(id) {
+        let shared = Arc::new(SessionShared::new(
+            id.to_string(),
+            tx,
+            rx,
+            setup == Setup::Load,
+        ));
+        let held = lock(&self.orphans).remove(id);
+        if let (Setup::New, Some(held)) = (setup, held) {
             for event in held {
                 let _ = shared.tx.send(event);
             }
@@ -622,8 +676,16 @@ impl Routes {
         Ok(shared)
     }
 
-    pub fn unregister(&self, id: &str) {
-        lock(&self.sessions).remove(id);
+    /// Stop routing to `shared`. Only that registration goes: a later one
+    /// for the same id is left alone.
+    pub fn unregister(&self, shared: &SessionShared) {
+        let mut sessions = lock(&self.sessions);
+        if sessions
+            .get(&shared.id)
+            .is_some_and(|open| std::ptr::eq(Arc::as_ptr(open), shared))
+        {
+            sessions.remove(&shared.id);
+        }
     }
 
     pub fn open_sessions(&self) -> Vec<Arc<SessionShared>> {

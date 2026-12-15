@@ -599,6 +599,71 @@ async fn an_open_session_is_not_loaded_or_resumed_over_itself() {
 }
 
 #[tokio::test]
+async fn a_session_whose_opening_is_abandoned_can_be_opened_again() {
+    let dir = workspace("abandoned-open");
+    let client = connect(&[], Host::new(PermissionDecision::AllowOnce)).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let id = session.id().to_string();
+    session.close().await.unwrap();
+    // Each call is polled once, so it is let go of before the agent can
+    // answer, and then made again in full.
+    let abandoned = client.resume_session(&id, SessionConfig::new(&dir));
+    assert!(futures::FutureExt::now_or_never(abandoned).is_none());
+    let resumed = client
+        .resume_session(&id, SessionConfig::new(&dir))
+        .await
+        .unwrap();
+    resumed.close().await.unwrap();
+    let abandoned = client.load_session(&id, SessionConfig::new(&dir));
+    assert!(futures::FutureExt::now_or_never(abandoned).is_none());
+    let (loaded, _) = client
+        .load_session(&id, SessionConfig::new(&dir))
+        .await
+        .unwrap();
+    let (events, outcome) = loaded
+        .prompt_text("loaded again")
+        .await
+        .unwrap()
+        .collect_all()
+        .await
+        .unwrap();
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+    assert!(text_of(&events).contains("loaded again"));
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
+async fn a_turn_answered_in_time_is_not_timed_out_by_a_slow_reader() {
+    let dir = workspace("slow-reader");
+    let client = AcpClient::builder(fake(&[]))
+        .timeouts(Timeouts {
+            prompt: Some(Duration::from_secs(1)),
+            ..quick()
+        })
+        .connect()
+        .await
+        .unwrap();
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let turn = session.prompt_text("in time").await.unwrap();
+    // The agent answers at once; the reader comes back after the deadline.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (events, outcome) = turn.collect_all().await.unwrap();
+    assert!(!outcome.timed_out);
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+    assert!(text_of(&events).contains("in time"));
+    // Nothing was cancelled, so nothing reaches the next turn.
+    let next = session
+        .prompt_text("next")
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(next.stop_reason, StopReason::EndTurn);
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
 async fn one_turn_at_a_time() {
     let dir = workspace("one-turn");
     let client = connect(&["slow"], Host::new(PermissionDecision::AllowOnce)).await;
