@@ -180,3 +180,93 @@ async fn an_existing_author_name_is_kept() {
         Some("upstream")
     );
 }
+
+/// Streams fixed updates, for author-continuity checks.
+struct Chunks(Vec<ChatResponseUpdate>);
+
+#[async_trait]
+impl ChatClient for Chunks {
+    async fn get_response(&self, _: Vec<Message>, _: ChatOptions) -> Result<ChatResponse> {
+        Ok(ChatResponse::from_updates(self.0.clone()))
+    }
+
+    async fn get_streaming_response(&self, _: Vec<Message>, _: ChatOptions) -> Result<ChatStream> {
+        Ok(futures::stream::iter(self.0.clone().into_iter().map(Ok)).boxed())
+    }
+}
+
+fn chunk(text: &str, author: Option<&str>, message_id: Option<&str>) -> ChatResponseUpdate {
+    ChatResponseUpdate {
+        contents: vec![Content::text(text)],
+        role: Some(Role::assistant()),
+        author_name: author.map(str::to_string),
+        message_id: message_id.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+async fn streamed_history(updates: Vec<ChatResponseUpdate>) -> Vec<Message> {
+    let agent = Agent::builder(Chunks(updates)).name("worker").build();
+    let history = InMemoryHistoryProvider::new();
+    let mut session = AgentSession::new();
+    session.context_providers.push(Arc::new(history.clone()));
+    let mut stream = agent
+        .run_stream(vec![Message::user("go")], Some(session), None)
+        .await
+        .unwrap();
+    while let Some(update) = stream.next().await {
+        update.unwrap();
+    }
+    drop(stream);
+    history
+        .list_messages()
+        .into_iter()
+        .filter(|m| m.role == Role::assistant())
+        .collect()
+}
+
+/// A stream that names its author only on the opening chunk keeps that
+/// author for the rest of the message, with or without a shared message id.
+#[tokio::test]
+async fn a_streamed_author_carries_over_unnamed_chunks() {
+    for id in [None, Some("m1")] {
+        let replies = streamed_history(vec![
+            chunk("one", Some("writer"), id),
+            chunk(" two", None, id),
+            chunk(" three", None, id),
+        ])
+        .await;
+        assert_eq!(replies.len(), 1, "id={id:?}: {replies:?}");
+        assert_eq!(replies[0].text(), "one two three");
+        assert_eq!(
+            replies[0].author_name.as_deref(),
+            Some("writer"),
+            "id={id:?}"
+        );
+    }
+}
+
+/// A new message id starts a new author: the next message without its own
+/// name falls back to the agent's.
+#[tokio::test]
+async fn a_new_message_does_not_inherit_the_previous_author() {
+    let replies = streamed_history(vec![
+        chunk("one", Some("writer"), Some("m1")),
+        chunk("two", None, Some("m2")),
+    ])
+    .await;
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[0].author_name.as_deref(), Some("writer"));
+    assert_eq!(replies[1].author_name.as_deref(), Some("worker"));
+}
+
+/// An id or role arriving after an opening chunk that had none is the same
+/// message, not a new one.
+#[tokio::test]
+async fn a_late_message_id_keeps_the_author() {
+    let mut opening = chunk("one", Some("writer"), None);
+    opening.role = None;
+    let replies = streamed_history(vec![opening, chunk(" two", None, Some("m1"))]).await;
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0].author_name.as_deref(), Some("writer"));
+}

@@ -1817,10 +1817,33 @@ impl ChatClient for PromptCachePreserving {
     ) -> Result<crate::client::ChatStream> {
         let stream = self.inner.get_streaming_response(messages, options).await?;
         let name = self.name.clone();
+        // A stream may name its author on a message's opening chunk only.
+        // The chunks after it continue under that author, so they inherit
+        // it rather than taking the agent's name, which would read as a
+        // change of author and split (or re-attribute) the message. A change
+        // of a known message id or role starts a new message and forgets
+        // the author.
+        let mut author: Option<String> = None;
+        let mut message: (Option<String>, Option<crate::types::Role>) = (None, None);
         Ok(Box::pin(stream.map(move |update| {
             update.map(|mut u| {
-                if u.author_name.is_none() {
-                    u.author_name = Some(name.clone());
+                let starts_new =
+                    (message.0.is_some() && u.message_id.is_some() && u.message_id != message.0)
+                        || (message.1.is_some() && u.role.is_some() && u.role != message.1);
+                if starts_new {
+                    author = None;
+                }
+                if u.message_id.is_some() {
+                    message.0 = u.message_id.clone();
+                }
+                if u.role.is_some() {
+                    message.1 = u.role.clone();
+                }
+                match &u.author_name {
+                    Some(explicit) => author = Some(explicit.clone()),
+                    None => {
+                        u.author_name = Some(author.clone().unwrap_or_else(|| name.clone()));
+                    }
                 }
                 u
             })

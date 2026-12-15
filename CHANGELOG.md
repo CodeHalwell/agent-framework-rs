@@ -17,7 +17,9 @@ Upstream drift from `619153ce` to `b9385bb7` (2026-12-12), recorded in
 - A named `Agent` now stamps its name on each model response inside the
   tool loop, not only at the end of the run. The messages the loop resends
   then match what history replays next turn, so providers' prompt-cache
-  prefixes survive (upstream .NET #10674).
+  prefixes survive (upstream .NET #10674). When streaming, an author the
+  provider names on a message's opening chunk carries over to that
+  message's unnamed chunks.
 - `AgUiChatClient` always sends `state` and `forwardedProps` (as `null`
   when unset), which the AG-UI `RunAgentInput` schema requires (#10407).
 
