@@ -529,22 +529,28 @@ impl AcpSession {
             .clone()
             .try_lock_owned()
             .map_err(|_| AcpError::TurnInProgress)?;
-        let pending = inner
-            .rpc
-            .send_request(
-                "session/prompt",
-                json!({"sessionId": self.shared.id, "prompt": prompt}),
-            )
-            .await
-            .map_err(|e| inner.explain(e))?;
+        // The prompt timeout covers sending it too: an agent that has
+        // stopped reading cannot hold the call here.
         let deadline = inner
             .timeouts
             .prompt
-            .map(|d| Box::pin(tokio::time::sleep(d)));
+            .map(|limit| tokio::time::Instant::now() + limit);
+        let send = inner.rpc.send_request(
+            "session/prompt",
+            json!({"sessionId": self.shared.id, "prompt": prompt}),
+        );
+        let sent = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, send)
+                .await
+                .unwrap_or_else(|_| Err(AcpError::Timeout("session/prompt".into()))),
+            None => send.await,
+        };
+        let pending = sent.map_err(|e| inner.explain(e))?;
+        let deadline = deadline.map(|at| Box::pin(tokio::time::sleep_until(at)));
         Ok(PromptTurn {
             shared: self.shared.clone(),
             inner,
-            events,
+            events: Some(events),
             events_open: true,
             response: Some(pending.rx),
             outcome: None,
@@ -586,11 +592,18 @@ async fn cancel(inner: &ClientInner, session_id: &str) -> Result<()> {
 /// the agent answers the prompt. Every update sent before the answer is
 /// yielded before the stream ends.
 ///
-/// Dropping a turn before it ends cancels it.
+/// Dropping a turn before the agent has answered it cancels it. The session
+/// stays busy ([`AcpError::TurnInProgress`]) until the agent answers the
+/// cancelled prompt, or the connection ends, and the rest of that turn's
+/// updates are discarded, so neither the cancel nor stray updates reach the
+/// next turn. That includes a turn that ended in [`AcpError::Timeout`]
+/// because the agent never answered.
 pub struct PromptTurn {
     shared: Arc<SessionShared>,
     inner: Arc<ClientInner>,
-    events: OwnedMutexGuard<mpsc::UnboundedReceiver<SessionEvent>>,
+    /// The session's update stream, held for the turn: `None` only once
+    /// handed to the drain on drop.
+    events: Option<OwnedMutexGuard<mpsc::UnboundedReceiver<SessionEvent>>>,
     events_open: bool,
     response: Option<oneshot::Receiver<std::result::Result<Value, RpcError>>>,
     outcome: Option<Result<TurnOutcome>>,
@@ -708,8 +721,8 @@ impl Stream for PromptTurn {
             if this.done {
                 return Poll::Ready(None);
             }
-            if this.events_open {
-                match this.events.poll_recv(cx) {
+            if let (true, Some(events)) = (this.events_open, this.events.as_mut()) {
+                match events.poll_recv(cx) {
                     Poll::Ready(Some(event)) => return Poll::Ready(Some(event)),
                     Poll::Ready(None) => this.events_open = false,
                     Poll::Pending => {}
@@ -741,8 +754,10 @@ impl Stream for PromptTurn {
             }
             if let Some(deadline) = this.cancel_deadline.as_mut() {
                 if deadline.as_mut().poll(cx).is_ready() {
+                    // The agent has not answered even the cancel. The turn
+                    // ends here, but `response` is kept: dropping the turn
+                    // waits for it before the session takes another.
                     this.cancel_deadline = None;
-                    this.response = None;
                     this.outcome = Some(Err(AcpError::Timeout("session/prompt".into())));
                     continue;
                 }
@@ -754,12 +769,56 @@ impl Stream for PromptTurn {
 
 impl Drop for PromptTurn {
     fn drop(&mut self) {
-        if self.response.is_some() && !self.cancel_sent && !self.inner.rpc.is_closed() {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                self.send_cancel();
-            } else {
-                self.inner.broker.cancel_session(&self.shared.id);
+        // Answered: the session is free once the guard goes.
+        let Some(response) = self.response.take() else {
+            return;
+        };
+        self.inner.broker.cancel_session(&self.shared.id);
+        if self.inner.rpc.is_closed() {
+            return;
+        }
+        let (Ok(runtime), Some(events)) =
+            (tokio::runtime::Handle::try_current(), self.events.take())
+        else {
+            return;
+        };
+        runtime.spawn(drain_abandoned_turn(
+            self.inner.clone(),
+            self.shared.id.clone(),
+            !self.cancel_sent,
+            events,
+            response,
+        ));
+    }
+}
+
+/// Cancel a turn its caller let go of, and keep the session busy until the
+/// agent answers it, discarding the turn's remaining updates.
+async fn drain_abandoned_turn(
+    inner: Arc<ClientInner>,
+    session_id: String,
+    send_cancel: bool,
+    mut events: OwnedMutexGuard<mpsc::UnboundedReceiver<SessionEvent>>,
+    mut response: oneshot::Receiver<std::result::Result<Value, RpcError>>,
+) {
+    // Sent while the session is still held, so it cannot reach a later turn.
+    if send_cancel {
+        let _ = inner
+            .rpc
+            .notify("session/cancel", json!({"sessionId": session_id}))
+            .await;
+    }
+    loop {
+        tokio::select! {
+            // Answered, or the connection ended.
+            _ = &mut response => break,
+            event = events.recv() => {
+                if event.is_none() {
+                    break;
+                }
             }
         }
     }
+    // Updates sent before the answer were routed before it resolved.
+    while events.try_recv().is_ok() {}
 }

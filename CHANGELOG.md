@@ -32,8 +32,12 @@ agents.
   not reused, cancelling a turn answers a pending request as cancelled, and
   a tool call that has already finished is never put to the host again,
   including when the agent replays history after `session/load` (each
-  answer is recorded with its `DecisionSource`). File-system requests are
-  confined to the session's root (`RootedFileSystem`).
+  answer is recorded with its `DecisionSource`). A turn dropped before it
+  ends is cancelled, and the session takes no new prompt until the agent
+  has answered the old one. Timeouts cover sending as well as waiting, and
+  shutdown is not held up by an agent that has stopped reading.
+  File-system requests are confined to the session's root
+  (`RootedFileSystem`), symlinks included.
   `AcpAgent` wraps a session as a `SupportsAgentRun` agent.
   `providers` holds launch presets for Codex, Claude Code, Copilot, Gemini
   and Antigravity; `fake_agent` and the `af-acp-fake-agent` binary are a

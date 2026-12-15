@@ -472,6 +472,76 @@ async fn one_turn_at_a_time() {
 }
 
 #[tokio::test]
+async fn a_dropped_turn_holds_the_session_until_the_agent_has_stopped() {
+    let dir = workspace("dropped-turn");
+    let host = Host::new(PermissionDecision::AllowOnce);
+    let client = connect(&["slow"], host.clone()).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let mut turn = session.prompt_text("slow first").await.unwrap();
+    // The agent is under way: its first update has arrived.
+    turn.next().await.expect("an update");
+    drop(turn);
+
+    // Until the agent answers the cancelled prompt, the old turn owns the
+    // session, so the cancel cannot land on a new one.
+    assert!(matches!(
+        session.prompt_text("quick second").await.unwrap_err(),
+        AcpError::TurnInProgress
+    ));
+    let second = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match session.prompt_text("quick second").await {
+                Ok(turn) => break turn,
+                Err(AcpError::TurnInProgress) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                Err(other) => panic!("{other}"),
+            }
+        }
+    })
+    .await
+    .expect("the dropped turn is drained");
+    let (events, outcome) = second.collect_all().await.unwrap();
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+    let text = text_of(&events);
+    assert!(text.contains("Working on: quick second"), "{text}");
+    assert!(!text.contains("slow first"), "{text}");
+    assert_eq!(notes(&dir), "quick second\n");
+    assert_eq!(host.prompts(), 1);
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
+async fn a_prompt_the_agent_never_reads_times_out_and_shutdown_still_finishes() {
+    let dir = workspace("stops-reading");
+    let client = AcpClient::builder(fake(&["stops-reading"]))
+        .timeouts(Timeouts {
+            prompt: Some(Duration::from_millis(300)),
+            ..quick()
+        })
+        .connect()
+        .await
+        .unwrap();
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    // Far more than a pipe holds, so the write itself blocks.
+    let big = "x".repeat(8 << 20);
+    let started = std::time::Instant::now();
+    let refused = tokio::time::timeout(Duration::from_secs(10), session.prompt_text(big))
+        .await
+        .expect("the prompt timeout covers sending")
+        .unwrap_err();
+    assert!(matches!(refused, AcpError::Timeout(_)), "{refused}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // The half-written prompt closed the agent's input, so nothing more
+    // is written after it.
+    assert!(session.prompt_text("again").await.is_err());
+    let report = tokio::time::timeout(Duration::from_secs(20), client.shutdown())
+        .await
+        .expect("shutdown is not held up by the stalled write");
+    assert!(report.is_clean());
+}
+
+#[tokio::test]
 async fn a_session_close_without_support_is_reported() {
     let dir = workspace("no-close");
     let client = connect(&["no-close"], Host::new(PermissionDecision::AllowOnce)).await;

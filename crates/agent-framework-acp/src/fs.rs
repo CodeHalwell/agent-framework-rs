@@ -49,8 +49,13 @@ pub trait FileSystemAccess: Send + Sync {
 }
 
 /// The disk under one directory. Paths must be absolute (as the protocol
-/// requires) and resolve inside the root; `..` components and symlinks
-/// that lead out of it are refused.
+/// requires) and resolve inside the root; `..` components, symlinks that
+/// lead out of it and symlinks to nothing are refused.
+///
+/// Paths are checked when the request arrives. A process that can change
+/// the workspace at the same time could still swap a checked directory for
+/// a link before the file is opened; this guards against what the agent
+/// asks for, not against a concurrent attacker on the same disk.
 #[derive(Debug, Clone)]
 pub struct RootedFileSystem {
     root: PathBuf,
@@ -85,11 +90,14 @@ impl RootedFileSystem {
             .root
             .canonicalize()
             .map_err(|e| RpcError::internal(format!("the root is unavailable: {e}")))?;
-        // Resolve symlinks through the deepest existing ancestor, so a new
-        // file is checked by where its directory really is.
+        // Resolve symlinks through the deepest entry that exists, so a new
+        // file is checked by where its directory really is. An entry counts
+        // as existing even when it is a symlink to nothing: such a link is
+        // refused rather than written through, since its target could be
+        // anywhere.
         let mut existing = path.to_path_buf();
         let mut rest = Vec::new();
-        while !existing.exists() {
+        while existing.symlink_metadata().is_err() {
             match (existing.file_name(), existing.parent()) {
                 (Some(name), Some(parent)) => {
                     rest.push(name.to_os_string());
@@ -97,6 +105,16 @@ impl RootedFileSystem {
                 }
                 _ => break,
             }
+        }
+        let dangling = existing
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+            && !existing.exists();
+        if dangling {
+            return Err(RpcError::invalid_params(format!(
+                "{} is a symlink to nothing",
+                existing.display()
+            )));
         }
         let mut resolved = existing
             .canonicalize()
@@ -194,6 +212,31 @@ mod tests {
                 .write_text_file("s", &root.join("escape/x.txt"), "x")
                 .await
                 .is_err());
+
+            // A link to a file that does not exist yet, outside the root.
+            let outside =
+                std::env::temp_dir().join(format!("af-acp-fs-outside-{}", uuid::Uuid::new_v4()));
+            std::os::unix::fs::symlink(&outside, root.join("dangling")).unwrap();
+            let refused = fs
+                .write_text_file("s", &root.join("dangling"), "x")
+                .await
+                .unwrap_err();
+            assert!(refused.message.contains("symlink to nothing"), "{refused}");
+            assert!(!outside.exists());
+            assert!(fs
+                .read_text_file("s", &root.join("dangling"), None, None)
+                .await
+                .is_err());
+
+            // A link inside the root to an existing file still works.
+            std::os::unix::fs::symlink(root.join("a.txt"), root.join("alias")).unwrap();
+            fs.write_text_file("s", &root.join("alias"), "via link")
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(root.join("a.txt")).unwrap(),
+                "via link"
+            );
         }
     }
 }

@@ -16,7 +16,7 @@ use agent_framework_sandbox::{BoxedRead, BoxedWrite};
 use futures::future::BoxFuture;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{oneshot, Mutex, Notify};
+use tokio::sync::{oneshot, watch, Mutex, MutexGuard, Notify};
 
 use crate::error::{AcpError, RpcError};
 use crate::schema::error_codes;
@@ -36,7 +36,7 @@ pub(crate) trait Dispatcher: Send + Sync + 'static {
 }
 
 type Pending = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>>;
-type Writer = Arc<Mutex<Option<BoxedWrite>>>;
+type Writer = Arc<Input>;
 /// Incoming requests still being answered, by their id as JSON text.
 type Inflight = Arc<StdMutex<HashMap<String, tokio::task::AbortHandle>>>;
 
@@ -50,21 +50,75 @@ pub(crate) struct RpcConnection {
     stderr: Arc<StdMutex<String>>,
 }
 
-async fn write_message(writer: &Writer, message: &Value) -> Result<(), AcpError> {
-    let mut guard = writer.lock().await;
-    let Some(stream) = guard.as_mut() else {
-        return Err(AcpError::ShutDown);
-    };
+/// The agent's input: one writer at a time, each message a whole line.
+pub(crate) struct Input {
+    stream: Mutex<Option<BoxedWrite>>,
+    /// Set when the input is being closed, to interrupt a write the agent
+    /// has stopped reading.
+    closing: watch::Sender<bool>,
+}
+
+impl Input {
+    fn new(stream: BoxedWrite) -> Self {
+        Self {
+            stream: Mutex::new(Some(stream)),
+            closing: watch::Sender::new(false),
+        }
+    }
+}
+
+/// Holds the input while one line is written. If the write does not finish
+/// (it failed, or its future was dropped part-way, by a timeout or by
+/// [`RpcConnection::close_input`]), part of the line may already be in the
+/// pipe and anything written after it would be read as garbage, so the
+/// input is closed instead.
+struct LineInFlight<'a> {
+    slot: MutexGuard<'a, Option<BoxedWrite>>,
+    finished: bool,
+}
+
+impl Drop for LineInFlight<'_> {
+    fn drop(&mut self) {
+        if !self.finished && self.slot.take().is_some() {
+            tracing::debug!(
+                target: "agent_framework::acp",
+                "a message to the agent was cut off; its input is closed"
+            );
+        }
+    }
+}
+
+async fn write_message(input: &Input, message: &Value) -> Result<(), AcpError> {
     let mut line = message.to_string();
     line.push('\n');
-    let result = async {
-        stream.write_all(line.as_bytes()).await?;
-        stream.flush().await
+    let mut closing = input.closing.subscribe();
+    if *closing.borrow_and_update() {
+        return Err(AcpError::ShutDown);
     }
-    .await;
-    result.map_err(|_| AcpError::ConnectionClosed {
-        stderr: String::new(),
-    })
+    let write = async {
+        let slot = input.stream.lock().await;
+        if slot.is_none() {
+            return Err(AcpError::ShutDown);
+        }
+        let mut in_flight = LineInFlight {
+            slot,
+            finished: false,
+        };
+        let stream = in_flight.slot.as_mut().expect("checked above");
+        let result = async {
+            stream.write_all(line.as_bytes()).await?;
+            stream.flush().await
+        }
+        .await;
+        in_flight.finished = result.is_ok();
+        result.map_err(|_| AcpError::ConnectionClosed {
+            stderr: String::new(),
+        })
+    };
+    tokio::select! {
+        result = write => result,
+        _ = closing.wait_for(|closing| *closing) => Err(AcpError::ShutDown),
+    }
 }
 
 fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -81,7 +135,7 @@ impl RpcConnection {
         dispatcher: Arc<dyn Dispatcher>,
     ) -> Arc<Self> {
         let connection = Arc::new(Self {
-            writer: Arc::new(Mutex::new(Some(stdin))),
+            writer: Arc::new(Input::new(stdin)),
             pending: Arc::new(StdMutex::new(HashMap::new())),
             inflight: Arc::new(StdMutex::new(HashMap::new())),
             next_id: AtomicU64::new(0),
@@ -139,16 +193,26 @@ impl RpcConnection {
         self.closed.load(Ordering::SeqCst)
     }
 
-    /// Send a request and wait for its response, for at most `timeout`.
+    /// Send a request and wait for its response, for at most `timeout`,
+    /// sending included.
     pub async fn request(
         &self,
         method: &str,
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, AcpError> {
-        let response = self.send_request(method, params).await?;
-        let outcome = match timeout {
-            Some(limit) => match tokio::time::timeout(limit, response.rx).await {
+        let deadline = timeout.map(|limit| tokio::time::Instant::now() + limit);
+        let response = match deadline {
+            Some(deadline) => {
+                match tokio::time::timeout_at(deadline, self.send_request(method, params)).await {
+                    Ok(sent) => sent?,
+                    Err(_) => return Err(AcpError::Timeout(method.to_string())),
+                }
+            }
+            None => self.send_request(method, params).await?,
+        };
+        let outcome = match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, response.rx).await {
                 Ok(outcome) => outcome,
                 Err(_) => {
                     lock(&self.pending).remove(&response.id);
@@ -165,6 +229,8 @@ impl RpcConnection {
     }
 
     /// Send a request now; its response arrives on the returned receiver.
+    /// Dropping the future before it finishes withdraws the request (and,
+    /// if the message was part-written, closes the agent's input).
     pub async fn send_request(
         &self,
         method: &str,
@@ -173,20 +239,24 @@ impl RpcConnection {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         lock(&self.pending).insert(id, tx);
+        let withdraw = Withdraw {
+            pending: &self.pending,
+            id,
+            armed: true,
+        };
         // The reader marks the connection closed before failing what is
         // pending, so either it sees this entry or this sees the mark.
         if self.is_closed() {
-            lock(&self.pending).remove(&id);
             return Err(self.closed_error());
         }
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         if let Err(error) = write_message(&self.writer, &message).await {
-            lock(&self.pending).remove(&id);
             return Err(match error {
                 AcpError::ConnectionClosed { .. } => self.closed_error(),
                 other => other,
             });
         }
+        withdraw.disarm();
         Ok(PendingResponse { id, rx })
     }
 
@@ -197,9 +267,11 @@ impl RpcConnection {
     }
 
     /// Close the agent's input. Further writes fail with
-    /// [`AcpError::ShutDown`].
+    /// [`AcpError::ShutDown`], and a write the agent has stopped reading is
+    /// interrupted rather than waited for.
     pub async fn close_input(&self) {
-        if let Some(mut stream) = self.writer.lock().await.take() {
+        self.writer.closing.send_replace(true);
+        if let Some(mut stream) = self.writer.stream.lock().await.take() {
             let _ = stream.shutdown().await;
         }
     }
@@ -217,6 +289,27 @@ impl RpcConnection {
             }
         };
         tokio::time::timeout(limit, wait).await.is_ok()
+    }
+}
+
+/// Removes a request from the pending table unless it was sent.
+struct Withdraw<'a> {
+    pending: &'a Pending,
+    id: u64,
+    armed: bool,
+}
+
+impl Withdraw<'_> {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Withdraw<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            lock(self.pending).remove(&self.id);
+        }
     }
 }
 

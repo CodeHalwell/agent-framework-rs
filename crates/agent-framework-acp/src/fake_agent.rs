@@ -23,7 +23,10 @@
 //! - `replay-bug` — every prompt first re-asks permission for each call
 //!   already completed (including those replayed by `session/load`), then
 //!   asks for its new call twice at once.
-//! - `slow` — after the first message, waits for `session/cancel`.
+//! - `slow` — after the first message, waits for `session/cancel`, unless
+//!   the prompt starts with `quick`.
+//! - `stops-reading` — stops reading its input once `session/new` is
+//!   answered, as a wedged agent does.
 //! - `hung-shutdown` — ignores SIGTERM and the end of its input.
 //! - `detached-helper` — `session/new` starts a helper in a session of its
 //!   own that outlives `session/close`; its PID is appended to the file
@@ -325,7 +328,7 @@ impl Agent {
         let message = self.name("msg");
         self.update(session_id, json!({"sessionUpdate": "agent_thought_chunk", "content": text("Planning the change."), "messageId": self.name("thought")})).await;
         self.update(session_id, json!({"sessionUpdate": "agent_message_chunk", "content": text(format!("[{model}] Working on: {request}")), "messageId": message})).await;
-        if self.has("slow") {
+        if self.has("slow") && !request.starts_with("quick") {
             let waited = tokio::time::timeout(Duration::from_secs(60), async {
                 loop {
                     // Created before the check, so a cancel in between is not missed.
@@ -530,6 +533,18 @@ async fn serve(scenarios: HashSet<String>) {
             message.get("method").and_then(Value::as_str),
             message.get("id").filter(|id| !id.is_null()),
         ) {
+            (Some("session/new"), Some(id)) if agent.has("stops-reading") => {
+                let reply = agent.handle("session/new", params).await;
+                let message = match reply {
+                    Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                    Err((code, text)) => {
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}})
+                    }
+                };
+                agent.write(message).await;
+                // Input is left unread from here on; SIGTERM still ends it.
+                std::future::pending::<()>().await;
+            }
             (Some(method), Some(id)) => {
                 let agent = agent.clone();
                 let method = method.to_string();
