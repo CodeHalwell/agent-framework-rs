@@ -186,7 +186,7 @@ pub enum LearningError {
 
 const VERSION: u32 = 1;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Document {
     version: u32,
     #[serde(default)]
@@ -272,8 +272,9 @@ impl LearningStore {
         {
             return Ok(Recorded::Duplicate);
         }
+        let before = self.doc.clone();
         self.doc.verifications.push(verification);
-        self.save()?;
+        self.save_or_restore(before)?;
         Ok(Recorded::New)
     }
 
@@ -282,6 +283,7 @@ impl LearningStore {
         if self.is_opted_out(&rating.key.workspace) {
             return Ok(Recorded::OptedOut);
         }
+        let before = self.doc.clone();
         let partition = if rating.simulated {
             &mut self.doc.simulated_ratings
         } else {
@@ -291,7 +293,7 @@ impl LearningStore {
             return Ok(Recorded::Duplicate);
         }
         partition.push(rating);
-        self.save()?;
+        self.save_or_restore(before)?;
         Ok(Recorded::New)
     }
 
@@ -352,16 +354,18 @@ impl LearningStore {
     /// Stop recording and scoring signals for `workspace`. What is already
     /// kept stays until [`reset`](Self::reset).
     pub fn opt_out(&mut self, workspace: impl Into<String>) -> Result<(), LearningError> {
+        let before = self.doc.clone();
         if self.doc.opted_out.insert(workspace.into()) {
-            self.save()?;
+            self.save_or_restore(before)?;
         }
         Ok(())
     }
 
     /// Resume recording and scoring for `workspace`.
     pub fn opt_in(&mut self, workspace: &str) -> Result<(), LearningError> {
+        let before = self.doc.clone();
         if self.doc.opted_out.remove(workspace) {
-            self.save()?;
+            self.save_or_restore(before)?;
         }
         Ok(())
     }
@@ -373,25 +377,27 @@ impl LearningStore {
 
     /// Remove the real signals `scope` matches; returns how many went.
     pub fn reset(&mut self, scope: &ResetScope) -> Result<usize, LearningError> {
-        let before = self.doc.verifications.len() + self.doc.ratings.len();
+        let before = self.doc.clone();
         self.doc.verifications.retain(|v| !scope.matches(&v.key));
         self.doc.ratings.retain(|r| !scope.matches(&r.key));
-        let removed = before - self.doc.verifications.len() - self.doc.ratings.len();
+        let removed = before.verifications.len() + before.ratings.len()
+            - self.doc.verifications.len()
+            - self.doc.ratings.len();
         if removed > 0 {
-            self.save()?;
+            self.save_or_restore(before)?;
         }
         Ok(removed)
     }
 
     /// Remove the simulated ratings `scope` matches; returns how many went.
     pub fn reset_simulated(&mut self, scope: &ResetScope) -> Result<usize, LearningError> {
-        let before = self.doc.simulated_ratings.len();
+        let before = self.doc.clone();
         self.doc
             .simulated_ratings
             .retain(|r| !scope.matches(&r.key));
-        let removed = before - self.doc.simulated_ratings.len();
+        let removed = before.simulated_ratings.len() - self.doc.simulated_ratings.len();
         if removed > 0 {
-            self.save()?;
+            self.save_or_restore(before)?;
         }
         Ok(removed)
     }
@@ -404,8 +410,9 @@ impl LearningStore {
         text: impl Into<String>,
         reason: impl Into<String>,
     ) -> Result<u32, LearningError> {
+        let before = self.doc.clone();
         let version = self.entry_mut(&target).propose(text.into(), reason.into());
-        self.save()?;
+        self.save_or_restore(before)?;
         Ok(version)
     }
 
@@ -415,13 +422,15 @@ impl LearningStore {
         target: &GuidanceTarget,
         version: u32,
     ) -> Result<(), LearningError> {
+        let before = self.doc.clone();
         if !self.entry_mut(target).activate(version) {
+            self.doc = before;
             return Err(LearningError::NoSuchGuidance {
                 target: target.clone(),
                 version,
             });
         }
-        self.save()
+        self.save_or_restore(before)
     }
 
     /// Withdraw the active version of `target`'s guidance and restore the
@@ -431,17 +440,21 @@ impl LearningStore {
         &mut self,
         target: &GuidanceTarget,
     ) -> Result<Option<Option<u32>>, LearningError> {
+        let before = self.doc.clone();
         let reverted = self.entry_mut(target).revert();
         if reverted.is_some() {
-            self.save()?;
+            self.save_or_restore(before)?;
+        } else {
+            self.doc = before;
         }
         Ok(reverted)
     }
 
     /// Switch `target`'s guidance off, keeping its versions.
     pub fn disable_guidance(&mut self, target: &GuidanceTarget) -> Result<(), LearningError> {
+        let before = self.doc.clone();
         self.entry_mut(target).disable();
-        self.save()
+        self.save_or_restore(before)
     }
 
     /// Every target's guidance, for inspection.
@@ -481,12 +494,20 @@ impl LearningStore {
         &mut self.doc.guidance[index]
     }
 
-    fn save(&self) -> Result<(), LearningError> {
+    /// Write the document; if that fails, put back `before`, so a change
+    /// that cannot be saved (a full disk, say) is not kept in memory either
+    /// and can simply be recorded again.
+    fn save_or_restore(&mut self, before: Document) -> Result<(), LearningError> {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        write_atomically(path, &serde_json::to_vec_pretty(&self.doc)?)?;
-        Ok(())
+        let written = serde_json::to_vec_pretty(&self.doc)
+            .map_err(LearningError::from)
+            .and_then(|bytes| write_atomically(path, &bytes).map_err(LearningError::from));
+        if written.is_err() {
+            self.doc = before;
+        }
+        written
     }
 }
 

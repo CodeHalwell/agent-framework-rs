@@ -74,6 +74,30 @@ fn replayed_repairs_survive_a_restart_and_count_once() {
 }
 
 #[test]
+fn a_signal_that_cannot_be_saved_is_not_kept() {
+    let path = scratch("unsaved");
+    let dir = path.parent().unwrap().to_path_buf();
+    let mut store = LearningStore::open(&path).unwrap();
+    let [first, second, _] = <[Verification; 3]>::try_from(repairs()).unwrap();
+    assert_eq!(store.record_verification(first).unwrap(), Recorded::New);
+
+    // The store's directory becomes a file, so saving fails, much as a
+    // full disk would.
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(&dir, b"").unwrap();
+    assert!(store.record_verification(second.clone()).is_err());
+    assert_eq!(store.verifications().len(), 1);
+    assert!(store.opt_out("ledger").is_err());
+    assert!(!store.is_opted_out("ledger"));
+
+    // Once it can write again, the same signal is new, not a duplicate.
+    std::fs::remove_file(&dir).unwrap();
+    assert_eq!(store.record_verification(second).unwrap(), Recorded::New);
+    assert_eq!(LearningStore::open(&path).unwrap().verifications().len(), 2);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn unverified_runs_alone_leave_a_candidate_unscored() {
     let mut store = LearningStore::in_memory();
     let task = TaskKey::new("ledger", "repair");

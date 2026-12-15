@@ -128,7 +128,7 @@ pub enum JournalError {
     },
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Document {
     version: u32,
     runs: BTreeMap<String, Vec<Attempt>>,
@@ -273,35 +273,35 @@ impl RunJournal {
             }
             Recovery::Fresh | Recovery::Failed { .. } => {}
         }
-        let attempts = self.doc.runs.entry(run_id).or_default();
-        let number = attempts.len() as u32 + 1;
-        attempts.push(Attempt {
-            number,
-            candidate: selection.chosen.clone(),
-            selection_id: selection.id.clone(),
-            state: AttemptState::Started,
-            edits: Vec::new(),
-        });
-        self.save()?;
-        Ok(number)
+        self.commit(|doc| {
+            let attempts = doc.runs.entry(run_id).or_default();
+            let number = attempts.len() as u32 + 1;
+            attempts.push(Attempt {
+                number,
+                candidate: selection.chosen.clone(),
+                selection_id: selection.id.clone(),
+                state: AttemptState::Started,
+                edits: Vec::new(),
+            });
+            Ok(number)
+        })
     }
 
     /// Claim the edit with `digest` (see [`edit_digest`]) for an open
     /// attempt. Refuses, without recording anything, an edit the run already
-    /// applied.
+    /// applied. On an error nothing is claimed, so the edit must not be
+    /// applied; claiming it again later is safe.
     pub fn claim_edit(
         &mut self,
         run_id: &str,
         attempt: u32,
         digest: &str,
     ) -> Result<EditClaim, JournalError> {
-        let attempts = self.doc.runs.get_mut(run_id);
-        let Some(attempts) = attempts else {
-            return Err(JournalError::NotOpen {
-                run_id: run_id.into(),
-                attempt,
-            });
+        let not_open = || JournalError::NotOpen {
+            run_id: run_id.into(),
+            attempt,
         };
+        let attempts = self.doc.runs.get(run_id).ok_or_else(not_open)?;
         if let Some(previous) = attempts
             .iter()
             .find(|a| a.edits.iter().any(|e| e == digest))
@@ -310,18 +310,18 @@ impl RunJournal {
                 attempt: previous.number,
             });
         }
-        let Some(open) = attempts
-            .iter_mut()
-            .find(|a| a.number == attempt && a.state == AttemptState::Started)
-        else {
-            return Err(JournalError::NotOpen {
-                run_id: run_id.into(),
-                attempt,
-            });
-        };
-        open.edits.push(digest.to_string());
-        self.save()?;
-        Ok(EditClaim::Claimed)
+        self.commit(|doc| {
+            let open = doc
+                .runs
+                .get_mut(run_id)
+                .and_then(|a| {
+                    a.iter_mut()
+                        .find(|a| a.number == attempt && a.state == AttemptState::Started)
+                })
+                .ok_or_else(not_open)?;
+            open.edits.push(digest.to_string());
+            Ok(EditClaim::Claimed)
+        })
     }
 
     /// Finish an open attempt.
@@ -353,10 +353,13 @@ impl RunJournal {
 
     /// Forget a run.
     pub fn remove(&mut self, run_id: &str) -> Result<(), JournalError> {
-        if self.doc.runs.remove(run_id).is_some() {
-            self.save()?;
+        if !self.doc.runs.contains_key(run_id) {
+            return Ok(());
         }
-        Ok(())
+        self.commit(|doc| {
+            doc.runs.remove(run_id);
+            Ok(())
+        })
     }
 
     fn close(
@@ -365,28 +368,37 @@ impl RunJournal {
         attempt: u32,
         state: AttemptState,
     ) -> Result<(), JournalError> {
-        let open = self
-            .doc
-            .runs
-            .get_mut(run_id)
-            .and_then(|a| {
-                a.iter_mut()
-                    .find(|a| a.number == attempt && a.state == AttemptState::Started)
-            })
-            .ok_or_else(|| JournalError::NotOpen {
-                run_id: run_id.into(),
-                attempt,
-            })?;
-        open.state = state;
-        self.save()
+        self.commit(|doc| {
+            let open = doc
+                .runs
+                .get_mut(run_id)
+                .and_then(|a| {
+                    a.iter_mut()
+                        .find(|a| a.number == attempt && a.state == AttemptState::Started)
+                })
+                .ok_or_else(|| JournalError::NotOpen {
+                    run_id: run_id.into(),
+                    attempt,
+                })?;
+            open.state = state;
+            Ok(())
+        })
     }
 
-    fn save(&self) -> Result<(), JournalError> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        write_atomically(path, &serde_json::to_vec_pretty(&self.doc)?)?;
-        Ok(())
+    /// Apply `change` to a copy of the journal, write the copy, and only
+    /// then adopt it, so a change that cannot be saved (a full disk, say)
+    /// is not kept in memory either: memory never runs ahead of the disk.
+    fn commit<T>(
+        &mut self,
+        change: impl FnOnce(&mut Document) -> Result<T, JournalError>,
+    ) -> Result<T, JournalError> {
+        let mut next = self.doc.clone();
+        let value = change(&mut next)?;
+        if let Some(path) = &self.path {
+            write_atomically(path, &serde_json::to_vec_pretty(&next)?)?;
+        }
+        self.doc = next;
+        Ok(value)
     }
 }
 

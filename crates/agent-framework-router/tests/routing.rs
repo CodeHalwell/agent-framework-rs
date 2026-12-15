@@ -302,3 +302,58 @@ fn uuid_like() -> String {
             .as_nanos()
     )
 }
+
+#[test]
+fn a_change_that_cannot_be_saved_is_not_kept() {
+    let dir = std::env::temp_dir().join(format!("af-router-{}", uuid_like()));
+    let path = dir.join("runs.json");
+    let router = Router::new(fleet(), Policy::subscription_only());
+    let patch = edit_digest(b"--- a/ledger.rs\n+++ b/ledger.rs\n@@ fee @@");
+    let mut journal = RunJournal::open(&path).unwrap();
+    let attempt = journal
+        .begin(&router.route(&task("r1"), &NoScores).unwrap())
+        .unwrap();
+
+    // The journal's directory becomes a file, so every save fails, much
+    // as a full disk would.
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(&dir, b"").unwrap();
+    assert!(matches!(
+        journal.claim_edit("r1", attempt, &patch),
+        Err(JournalError::Io(_))
+    ));
+    assert!(journal.applied_edits("r1").is_empty());
+    assert!(journal
+        .finish("r1", attempt, AttemptOutcome::Succeeded)
+        .is_err());
+    assert!(matches!(
+        journal.recover("r1"),
+        Recovery::Interrupted { .. }
+    ));
+    assert!(journal
+        .begin(&router.route(&task("r2"), &NoScores).unwrap())
+        .is_err());
+    assert_eq!(journal.recover("r2"), Recovery::Fresh);
+    assert!(journal.remove("r1").is_err());
+    assert!(matches!(
+        journal.recover("r1"),
+        Recovery::Interrupted { .. }
+    ));
+
+    // Once it can write again, the same claim goes through, once.
+    std::fs::remove_file(&dir).unwrap();
+    assert_eq!(
+        journal.claim_edit("r1", attempt, &patch).unwrap(),
+        EditClaim::Claimed
+    );
+    assert_eq!(
+        journal.claim_edit("r1", attempt, &patch).unwrap(),
+        EditClaim::AlreadyApplied { attempt }
+    );
+    let reopened = RunJournal::open(&path).unwrap();
+    assert_eq!(
+        reopened.applied_edits("r1"),
+        std::iter::once(patch).collect()
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

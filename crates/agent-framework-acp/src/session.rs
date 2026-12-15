@@ -721,6 +721,33 @@ impl Stream for PromptTurn {
             if this.done {
                 return Poll::Ready(None);
             }
+            // Deadlines before updates, so an agent that never stops
+            // sending cannot outrun them.
+            if this.outcome.is_none() {
+                if let Some(deadline) = this.deadline.as_mut() {
+                    if deadline.as_mut().poll(cx).is_ready() {
+                        this.deadline = None;
+                        this.timed_out = true;
+                        this.send_cancel();
+                        this.cancel_deadline = Some(Box::pin(tokio::time::sleep(
+                            this.inner.timeouts.cancel_grace,
+                        )));
+                        continue;
+                    }
+                }
+                if let Some(deadline) = this.cancel_deadline.as_mut() {
+                    if deadline.as_mut().poll(cx).is_ready() {
+                        // The agent has not answered even the cancel. The
+                        // turn ends now, unread updates and all; `response`
+                        // is kept, so dropping the turn waits for it before
+                        // the session takes another.
+                        this.cancel_deadline = None;
+                        this.outcome = Some(Err(AcpError::Timeout("session/prompt".into())));
+                        this.done = true;
+                        return Poll::Ready(None);
+                    }
+                }
+            }
             if let (true, Some(events)) = (this.events_open, this.events.as_mut()) {
                 match events.poll_recv(cx) {
                     Poll::Ready(Some(event)) => return Poll::Ready(Some(event)),
@@ -738,27 +765,6 @@ impl Stream for PromptTurn {
                     this.response = None;
                     this.cancel_deadline = None;
                     this.outcome = Some(this.settle(received));
-                    continue;
-                }
-            }
-            if let Some(deadline) = this.deadline.as_mut() {
-                if deadline.as_mut().poll(cx).is_ready() {
-                    this.deadline = None;
-                    this.timed_out = true;
-                    this.send_cancel();
-                    this.cancel_deadline = Some(Box::pin(tokio::time::sleep(
-                        this.inner.timeouts.cancel_grace,
-                    )));
-                    continue;
-                }
-            }
-            if let Some(deadline) = this.cancel_deadline.as_mut() {
-                if deadline.as_mut().poll(cx).is_ready() {
-                    // The agent has not answered even the cancel. The turn
-                    // ends here, but `response` is kept: dropping the turn
-                    // waits for it before the session takes another.
-                    this.cancel_deadline = None;
-                    this.outcome = Some(Err(AcpError::Timeout("session/prompt".into())));
                     continue;
                 }
             }

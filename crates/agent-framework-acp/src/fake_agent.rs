@@ -27,6 +27,8 @@
 //!   the prompt starts with `quick`.
 //! - `stops-reading` — stops reading its input once `session/new` is
 //!   answered, as a wedged agent does.
+//! - `chatty` — after the first message, streams a chunk every millisecond
+//!   and never ends the turn, cancelled or not.
 //! - `hung-shutdown` — ignores SIGTERM and the end of its input.
 //! - `detached-helper` — `session/new` starts a helper in a session of its
 //!   own that outlives `session/close`; its PID is appended to the file
@@ -328,6 +330,12 @@ impl Agent {
         let message = self.name("msg");
         self.update(session_id, json!({"sessionUpdate": "agent_thought_chunk", "content": text("Planning the change."), "messageId": self.name("thought")})).await;
         self.update(session_id, json!({"sessionUpdate": "agent_message_chunk", "content": text(format!("[{model}] Working on: {request}")), "messageId": message})).await;
+        if self.has("chatty") {
+            loop {
+                self.update(session_id, json!({"sessionUpdate": "agent_message_chunk", "content": text("."), "messageId": message})).await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
         if self.has("slow") && !request.starts_with("quick") {
             let waited = tokio::time::timeout(Duration::from_secs(60), async {
                 loop {

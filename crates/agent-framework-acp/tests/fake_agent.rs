@@ -458,6 +458,40 @@ async fn a_turn_past_its_timeout_is_cancelled() {
 }
 
 #[tokio::test]
+async fn deadlines_hold_while_updates_keep_coming() {
+    let dir = workspace("chatty");
+    let client = AcpClient::builder(fake(&["chatty"]))
+        .timeouts(Timeouts {
+            prompt: Some(Duration::from_millis(200)),
+            cancel_grace: Duration::from_millis(200),
+            ..quick()
+        })
+        .connect()
+        .await
+        .unwrap();
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let mut turn = session.prompt_text("chatty").await.unwrap();
+    // A reader slower than the agent, so an update is always waiting.
+    let seen = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut seen = 0;
+        while turn.next().await.is_some() {
+            seen += 1;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        seen
+    })
+    .await
+    .expect("the deadlines end the turn however busy the stream");
+    assert!(seen > 0);
+    assert!(matches!(turn.outcome(), Some(Err(AcpError::Timeout(_)))));
+    drop(turn);
+    let report = tokio::time::timeout(Duration::from_secs(20), client.shutdown())
+        .await
+        .expect("shutdown finishes");
+    assert!(report.is_clean());
+}
+
+#[tokio::test]
 async fn one_turn_at_a_time() {
     let dir = workspace("one-turn");
     let client = connect(&["slow"], Host::new(PermissionDecision::AllowOnce)).await;
