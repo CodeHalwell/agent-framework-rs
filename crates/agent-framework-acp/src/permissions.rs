@@ -372,9 +372,11 @@ impl PermissionBroker {
                 cancelled.borrow_and_update();
                 let request = parsed.clone();
                 let future: BoxFuture<'static, (PermissionDecision, bool)> = Box::pin(async move {
+                    // A cancellation wins over an answer ready at once.
                     tokio::select! {
-                        decision = handler.decide(&request) => (decision, false),
+                        biased;
                         _ = cancelled.changed() => (PermissionDecision::Cancel, true),
+                        decision = handler.decide(&request) => (decision, false),
                     }
                 });
                 let shared = future.shared();
@@ -383,10 +385,14 @@ impl PermissionBroker {
             }
         };
         drop(ledger);
+        let generation = *session.cancel.borrow();
 
         Box::pin(async move {
             let (decision, was_cancelled) = decision.await;
             let mut ledger = lock(&session.ledger);
+            // Cancelled since the request came, the host's answer arriving
+            // first or not: the agent is told cancelled.
+            let was_cancelled = was_cancelled || *session.cancel.borrow() != generation;
             // The call may have finished while the host was deciding; an
             // answer for finished work is a refusal, whatever was decided.
             let finished =
@@ -622,6 +628,30 @@ mod tests {
             ),
         );
         assert!(known(&broker).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cancellation_wins_over_an_answer_ready_at_the_same_time() {
+        struct AtOnce;
+        #[async_trait]
+        impl PermissionHandler for AtOnce {
+            async fn decide(&self, _request: &PermissionRequest) -> PermissionDecision {
+                PermissionDecision::AllowOnce
+            }
+        }
+        for _ in 0..32 {
+            let broker = PermissionBroker::new(Arc::new(AtOnce));
+            let pending = broker.request(request("c1"));
+            broker.cancel_session("s");
+            let reply = pending.await.unwrap();
+            assert_eq!(
+                reply.pointer("/outcome/outcome").and_then(Value::as_str),
+                Some("cancelled")
+            );
+            assert_eq!(broker.log("s")[0].source, DecisionSource::Cancelled);
+            // Nothing was decided, so a later request asks again.
+            assert!(lock(&broker.session("s").ledger).decided.is_empty());
+        }
     }
 
     #[tokio::test]

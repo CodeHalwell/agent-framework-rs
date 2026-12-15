@@ -35,7 +35,13 @@ pub(crate) trait Dispatcher: Send + Sync + 'static {
     fn request(&self, method: &str, params: Value) -> BoxFuture<'static, Result<Value, RpcError>>;
 }
 
-type Pending = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>>;
+type Pending = Arc<StdMutex<HashMap<u64, oneshot::Sender<Response>>>>;
+
+/// A response, and when it arrived.
+pub(crate) struct Response {
+    pub at: tokio::time::Instant,
+    pub result: Result<Value, RpcError>,
+}
 type Writer = Arc<Input>;
 /// Incoming requests still being answered, by their id as JSON text.
 type Inflight = Arc<StdMutex<HashMap<String, tokio::task::AbortHandle>>>;
@@ -222,8 +228,12 @@ impl RpcConnection {
             None => response.rx.await,
         };
         match outcome {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(error)) => Err(AcpError::rpc(method, error)),
+            Ok(Response {
+                result: Ok(value), ..
+            }) => Ok(value),
+            Ok(Response {
+                result: Err(error), ..
+            }) => Err(AcpError::rpc(method, error)),
             Err(_) => Err(self.closed_error()),
         }
     }
@@ -315,7 +325,7 @@ impl Drop for Withdraw<'_> {
 
 pub(crate) struct PendingResponse {
     id: u64,
-    pub rx: oneshot::Receiver<Result<Value, RpcError>>,
+    pub rx: oneshot::Receiver<Response>,
 }
 
 struct ReaderState {
@@ -380,11 +390,14 @@ impl ReaderState {
                 let Some(sender) = lock(&self.pending).remove(&id) else {
                     return;
                 };
-                let outcome = match message.get("error") {
+                let result = match message.get("error") {
                     Some(error) if !error.is_null() => Err(RpcError::from_wire(error)),
                     _ => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
                 };
-                let _ = sender.send(outcome);
+                let _ = sender.send(Response {
+                    at: tokio::time::Instant::now(),
+                    result,
+                });
             }
             (None, None) => {
                 tracing::debug!(target: "agent_framework::acp", "skipping a message with neither method nor id");

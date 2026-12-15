@@ -679,6 +679,27 @@ async fn a_shutdown_the_caller_stops_waiting_for_still_finishes() {
 }
 
 #[tokio::test]
+async fn a_late_answer_is_late_however_slowly_it_is_read() {
+    let dir = workspace("late-answer");
+    let client = AcpClient::builder(fake(&["late"]))
+        .timeouts(Timeouts {
+            prompt: Some(Duration::from_millis(200)),
+            ..quick()
+        })
+        .connect()
+        .await
+        .unwrap();
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let turn = session.prompt_text("late").await.unwrap();
+    // The agent answers at about half a second, past the deadline; the
+    // reader comes back later still, so it never saw the deadline pass.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let outcome = turn.finish().await.unwrap();
+    assert!(outcome.timed_out);
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
 async fn a_turn_answered_in_time_is_not_timed_out_by_a_slow_reader() {
     let dir = workspace("slow-reader");
     let client = AcpClient::builder(fake(&[]))

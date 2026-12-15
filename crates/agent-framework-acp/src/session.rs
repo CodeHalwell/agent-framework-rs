@@ -12,11 +12,12 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, Mutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
-use tokio::time::Sleep;
+use tokio::time::{Instant, Sleep};
 
 use crate::client::{AcpClient, ClientInner};
-use crate::error::{AcpError, Result, RpcError, SelectionKind};
+use crate::error::{AcpError, Result, SelectionKind};
 use crate::permissions::PermissionRecord;
+use crate::rpc::Response;
 use crate::schema::{
     ContentBlock, LegacyModelState, McpServer, SessionConfigOption, SessionModeState, SessionSetup,
     SessionUpdate, StopReason,
@@ -581,7 +582,6 @@ impl AcpSession {
             None => send.await,
         };
         let pending = sent.map_err(|e| inner.explain(e))?;
-        let deadline = deadline.map(|at| Box::pin(tokio::time::sleep_until(at)));
         Ok(PromptTurn {
             shared: self.shared.clone(),
             inner,
@@ -589,7 +589,8 @@ impl AcpSession {
             events_open: true,
             response: Some(pending.rx),
             outcome: None,
-            deadline,
+            deadline_at: deadline,
+            deadline: deadline.map(|at| Box::pin(tokio::time::sleep_until(at))),
             cancel_deadline: None,
             timed_out: false,
             cancel_sent: false,
@@ -643,8 +644,10 @@ pub struct PromptTurn {
     /// handed to the drain on drop.
     events: Option<OwnedMutexGuard<mpsc::UnboundedReceiver<SessionEvent>>>,
     events_open: bool,
-    response: Option<oneshot::Receiver<std::result::Result<Value, RpcError>>>,
+    response: Option<oneshot::Receiver<Response>>,
     outcome: Option<Result<TurnOutcome>>,
+    /// When the agent must have answered by.
+    deadline_at: Option<Instant>,
     deadline: Option<Pin<Box<Sleep>>>,
     cancel_deadline: Option<Pin<Box<Sleep>>>,
     timed_out: bool,
@@ -725,6 +728,13 @@ impl PromptTurn {
     fn poll_response(&mut self, cx: &mut Context<'_>) {
         if let Some(rx) = self.response.as_mut() {
             if let Poll::Ready(received) = Pin::new(rx).poll(cx) {
+                // Late is judged by when the answer came, not by when the
+                // reader got round to it.
+                if let (Ok(response), Some(deadline)) = (&received, self.deadline_at) {
+                    if response.at > deadline {
+                        self.timed_out = true;
+                    }
+                }
                 self.response = None;
                 self.deadline = None;
                 self.cancel_deadline = None;
@@ -735,12 +745,9 @@ impl PromptTurn {
 
     fn settle(
         &self,
-        received: std::result::Result<
-            std::result::Result<Value, RpcError>,
-            oneshot::error::RecvError,
-        >,
+        received: std::result::Result<Response, oneshot::error::RecvError>,
     ) -> Result<TurnOutcome> {
-        match received {
+        match received.map(|response| response.result) {
             Ok(Ok(raw)) => {
                 let stop_reason = raw
                     .get("stopReason")
@@ -879,7 +886,7 @@ async fn drain_abandoned_turn(
     send_cancel: bool,
     cancel_write: Option<JoinHandle<()>>,
     mut events: OwnedMutexGuard<mpsc::UnboundedReceiver<SessionEvent>>,
-    mut response: oneshot::Receiver<std::result::Result<Value, RpcError>>,
+    mut response: oneshot::Receiver<Response>,
 ) {
     // Sent while the session is still held, so it cannot reach a later
     // turn. Bounded: an agent that has stopped reading cannot hold it.

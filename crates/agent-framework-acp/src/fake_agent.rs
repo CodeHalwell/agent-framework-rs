@@ -29,6 +29,7 @@
 //!   answered, as a wedged agent does.
 //! - `chatty` — after the first message, streams a chunk every millisecond
 //!   and never ends the turn, cancelled or not.
+//! - `late` — answers each prompt half a second after its first message.
 //! - `hung-shutdown` — ignores SIGTERM and the end of its input.
 //! - `detached-helper` — `session/new` starts a helper in a session of its
 //!   own that outlives `session/close`; its PID is appended to the file
@@ -351,6 +352,9 @@ impl Agent {
             if waited.is_ok() {
                 return cancelled();
             }
+        }
+        if self.has("late") {
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
         let notes = cwd.join("notes.txt");
         let path = notes.display().to_string();
