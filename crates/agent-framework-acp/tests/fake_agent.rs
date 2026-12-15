@@ -491,6 +491,71 @@ async fn deadlines_hold_while_updates_keep_coming() {
     assert!(report.is_clean());
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn dropping_every_handle_stops_an_agent_that_never_answers() {
+    let dir = workspace("abandoned-agent");
+    let client = AcpClient::builder(fake(&["chatty"]))
+        .timeouts(quick())
+        .connect()
+        .await
+        .unwrap();
+    let processes = client.owned_processes().await;
+    assert!(!processes.is_empty());
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let mut turn = session.prompt_text("chatty").await.unwrap();
+    turn.next().await.expect("an update");
+    // No shutdown: the turn, the session and the client are just dropped,
+    // with the agent still talking and never answering.
+    drop(turn);
+    drop(session);
+    drop(client);
+    let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+        while processes.iter().any(agent_framework_sandbox::is_alive) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(stopped.is_ok(), "the agent outlived every handle");
+}
+
+#[tokio::test]
+async fn an_abandoned_selection_leaves_the_session_refusing_prompts() {
+    let dir = workspace("abandoned-selection");
+    let client = AcpClient::builder(fake(&["stops-reading"]))
+        .timeouts(Timeouts {
+            // Shutdown's `session/close` goes unanswered too.
+            request: Duration::from_secs(1),
+            ..quick()
+        })
+        .connect()
+        .await
+        .unwrap();
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    // The agent will never answer; the caller gives up first.
+    assert!(tokio::time::timeout(
+        Duration::from_millis(100),
+        session.select_model("fake-deep")
+    )
+    .await
+    .is_err());
+    let refused = session.prompt_text("hello").await.unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            AcpError::SelectionInterrupted {
+                kind: SelectionKind::Model,
+                ..
+            }
+        ),
+        "{refused}"
+    );
+    let report = tokio::time::timeout(Duration::from_secs(20), client.shutdown())
+        .await
+        .expect("shutdown finishes");
+    assert!(report.is_clean());
+}
+
 #[tokio::test]
 async fn one_turn_at_a_time() {
     let dir = workspace("one-turn");

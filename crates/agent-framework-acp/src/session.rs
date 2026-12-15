@@ -452,6 +452,18 @@ impl AcpSession {
                 json!({"sessionId": self.shared.id, "modeId": requested}),
             ),
         };
+        // Until the agent answers, what is in effect is unknown. Recorded
+        // before the request, so a caller that abandons this call (drops
+        // the future) leaves the session refusing prompts, not trusting a
+        // selection the agent may since have changed.
+        let previous = std::mem::replace(
+            lock(&self.shared.state).selection_mut(kind),
+            Selection::Failed(AcpError::SelectionInterrupted {
+                kind,
+                requested: requested.to_string(),
+                reason: "the call was abandoned before the agent answered".into(),
+            }),
+        );
         let result = inner
             .rpc
             .request(method, params, Some(inner.timeouts.request))
@@ -461,6 +473,7 @@ impl AcpSession {
             Ok(response) => response,
             Err(error @ AcpError::Rpc { .. }) => {
                 // The agent refused: nothing changed on its side.
+                *state.selection_mut(kind) = previous;
                 return Err(inner.explain(error));
             }
             Err(error) => {
@@ -597,7 +610,9 @@ async fn cancel(inner: &ClientInner, session_id: &str) -> Result<()> {
 /// cancelled prompt, or the connection ends, and the rest of that turn's
 /// updates are discarded, so neither the cancel nor stray updates reach the
 /// next turn. That includes a turn that ended in [`AcpError::Timeout`]
-/// because the agent never answered.
+/// because the agent never answered: close the session, or shut the client
+/// down, to stop waiting. The wait does not keep the agent running; once
+/// every client, session and turn handle is gone, the process is stopped.
 pub struct PromptTurn {
     shared: Arc<SessionShared>,
     inner: Arc<ClientInner>,
@@ -673,10 +688,8 @@ impl PromptTurn {
         let inner = self.inner.clone();
         let id = self.shared.id.clone();
         tokio::spawn(async move {
-            let _ = inner
-                .rpc
-                .notify("session/cancel", json!({"sessionId": id}))
-                .await;
+            let notify = inner.rpc.notify("session/cancel", json!({"sessionId": id}));
+            let _ = tokio::time::timeout(inner.timeouts.cancel_grace, notify).await;
         });
     }
 
@@ -807,13 +820,17 @@ async fn drain_abandoned_turn(
     mut events: OwnedMutexGuard<mpsc::UnboundedReceiver<SessionEvent>>,
     mut response: oneshot::Receiver<std::result::Result<Value, RpcError>>,
 ) {
-    // Sent while the session is still held, so it cannot reach a later turn.
+    // Sent while the session is still held, so it cannot reach a later
+    // turn. Bounded: an agent that has stopped reading cannot hold it.
     if send_cancel {
-        let _ = inner
+        let notify = inner
             .rpc
-            .notify("session/cancel", json!({"sessionId": session_id}))
-            .await;
+            .notify("session/cancel", json!({"sessionId": session_id}));
+        let _ = tokio::time::timeout(inner.timeouts.cancel_grace, notify).await;
     }
+    // Nothing that owns the agent is kept while waiting: if every handle
+    // goes, the process is stopped, the connection ends and so does this.
+    drop(inner);
     loop {
         tokio::select! {
             // Answered, or the connection ended.

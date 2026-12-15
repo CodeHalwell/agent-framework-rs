@@ -522,7 +522,9 @@ impl AcpClient {
     }
 
     /// Stop the agent in order: close every open session where the agent
-    /// supports it, answer pending permission requests `cancelled`, close
+    /// supports it (together, so an agent that has stopped answering costs
+    /// one [`Timeouts::request`], not one per session), answer pending
+    /// permission requests `cancelled`, close
     /// the agent's input, let its last events drain, then stop its process
     /// tree (the root gets [`ShutdownPolicy::exit_grace`] to exit by itself
     /// and run its hooks; anything left, including helpers that outlived an
@@ -533,8 +535,14 @@ impl AcpClient {
             return ClientShutdownReport::default();
         }
         let mut report = ClientShutdownReport::default();
-        for shared in inner.routes.open_sessions() {
-            let outcome = crate::session::close_shared(inner, &shared).await;
+        let sessions = inner.routes.open_sessions();
+        let outcomes = futures::future::join_all(
+            sessions
+                .iter()
+                .map(|shared| crate::session::close_shared(inner, shared)),
+        )
+        .await;
+        for (shared, outcome) in sessions.iter().zip(outcomes) {
             report.sessions.push((shared.id.clone(), outcome));
         }
         inner.broker.cancel_all();
