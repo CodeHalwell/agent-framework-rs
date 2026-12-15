@@ -350,19 +350,26 @@ impl PermissionBroker {
 
         Box::pin(async move {
             let (decision, was_cancelled) = decision.await;
-            let option = choose(decision, &parsed.options);
-            let source = if was_cancelled {
-                DecisionSource::Cancelled
-            } else {
-                source
-            };
             let mut ledger = lock(&session.ledger);
+            // The call may have finished while the host was deciding; an
+            // answer for finished work is a refusal, whatever was decided.
+            let finished =
+                !was_cancelled && ledger.status.get(&call).is_some_and(|s| s.is_terminal());
+            // Only the request that asked the host settles the ledger.
             if source == DecisionSource::Host {
                 ledger.pending.remove(&call);
-                if !was_cancelled {
+                if !was_cancelled && !finished {
                     ledger.decided.insert(call.clone(), decision);
                 }
             }
+            let (decision, source) = if was_cancelled {
+                (decision, DecisionSource::Cancelled)
+            } else if finished {
+                (PermissionDecision::RejectOnce, DecisionSource::Finished)
+            } else {
+                (decision, source)
+            };
+            let option = choose(decision, &parsed.options);
             ledger.log.push(PermissionRecord {
                 session_id: parsed.session_id.clone(),
                 tool_call_id: call.clone(),
@@ -489,6 +496,33 @@ mod tests {
         assert_eq!(selected(&reply), Some("no"));
         assert_eq!(handler.0.load(Ordering::SeqCst), 0);
         assert_eq!(broker.log("s")[0].source, DecisionSource::Finished);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_finishes_while_the_host_decides_is_refused() {
+        let handler = Arc::new(Counting(AtomicUsize::new(0), PermissionDecision::AllowOnce));
+        let broker = PermissionBroker::new(handler.clone());
+        let first = broker.request(request("c1"));
+        let joined = broker.request(request("c1"));
+        // The agent reports the call finished before the host answers.
+        broker.observe(
+            "s",
+            &SessionUpdate::from_value(
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "failed"}),
+            ),
+        );
+        let (a, b) = tokio::join!(first, joined);
+        assert_eq!(selected(&a.unwrap()), Some("no"));
+        assert_eq!(selected(&b.unwrap()), Some("no"));
+        assert_eq!(handler.0.load(Ordering::SeqCst), 1);
+        let log = broker.log("s");
+        assert!(
+            log.iter().all(|r| r.source == DecisionSource::Finished),
+            "{log:?}"
+        );
+        assert!(log
+            .iter()
+            .all(|r| r.decision == Some(PermissionDecision::RejectOnce)));
     }
 
     #[tokio::test]
