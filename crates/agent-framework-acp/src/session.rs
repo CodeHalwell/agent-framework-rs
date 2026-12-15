@@ -669,8 +669,11 @@ impl PromptTurn {
 
     /// Cancel the turn (see [`AcpSession::cancel`]).
     pub async fn cancel(&mut self) -> Result<()> {
+        // Marked once sent: if this call is let go of first, dropping the
+        // turn still cancels it.
+        cancel(&self.inner, &self.shared.id).await?;
         self.cancel_sent = true;
-        cancel(&self.inner, &self.shared.id).await
+        Ok(())
     }
 
     /// Discard the remaining updates and return how the turn ended.
@@ -819,9 +822,16 @@ impl Drop for PromptTurn {
             .take()
             .filter(|write| !write.is_finished());
         let Some(response) = self.response.take() else {
-            // Answered: the session is free once the guard goes, or once a
-            // cancel still being written has gone, so it cannot reach the
-            // next turn.
+            // Answered, so every update of the turn has been routed: those
+            // the caller left unread are discarded, not handed to the next
+            // turn.
+            if !self.done {
+                if let Some(events) = self.events.as_mut() {
+                    while events.try_recv().is_ok() {}
+                }
+            }
+            // The session is free once the guard goes, or once a cancel
+            // still being written has gone, so it cannot reach the next turn.
             if let (Some(write), Some(events), Ok(runtime)) = (
                 cancel_write,
                 self.events.take(),

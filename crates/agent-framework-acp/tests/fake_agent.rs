@@ -710,6 +710,30 @@ async fn a_turn_answered_in_time_is_not_timed_out_by_a_slow_reader() {
 }
 
 #[tokio::test]
+async fn a_turn_dropped_after_its_answer_leaves_nothing_for_the_next() {
+    let dir = workspace("dropped-answered");
+    let client = connect(&[], Host::new(PermissionDecision::AllowOnce)).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let mut turn = session.prompt_text("first request").await.unwrap();
+    // Time for the agent to answer, so the turn's updates are all queued.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(turn.next().await.is_some());
+    drop(turn);
+    let (events, outcome) = session
+        .prompt_text("second request")
+        .await
+        .unwrap()
+        .collect_all()
+        .await
+        .unwrap();
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+    let text = text_of(&events);
+    assert!(!text.contains("first request"), "{text}");
+    assert!(text.contains("second request"), "{text}");
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
 async fn one_turn_at_a_time() {
     let dir = workspace("one-turn");
     let client = connect(&["slow"], Host::new(PermissionDecision::AllowOnce)).await;
