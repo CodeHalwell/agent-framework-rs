@@ -243,6 +243,11 @@ pub struct FunctionInvocationContext {
     /// middleware may rewrite, it cannot be changed outside the crate, so
     /// enforcement judges the tool that actually runs.
     pub(crate) tool_name: Option<String>,
+    /// The call id the model chose for this invocation. `metadata["call_id"]`
+    /// carries a copy for middleware to read, but that map is public and
+    /// may be rewritten between the hook seam's halves; this one cannot be
+    /// changed outside the crate, so both halves report the same call.
+    pub(crate) call_id: Option<String>,
     /// Whether the function loop that dispatched this invocation shows the
     /// model a failed call's full error text (its
     /// `include_detailed_errors`), so middleware can judge the error result
@@ -262,6 +267,7 @@ impl FunctionInvocationContext {
             result_properties: serde_json::Map::new(),
             terminate: false,
             tool_name: None,
+            call_id: None,
             include_detailed_errors: false,
         }
     }
@@ -270,6 +276,20 @@ impl FunctionInvocationContext {
     pub(crate) fn with_tool_name(mut self, name: impl Into<String>) -> Self {
         self.tool_name = Some(name.into());
         self
+    }
+
+    /// Builder: record the model's call id for this invocation.
+    pub(crate) fn with_call_id(mut self, call_id: impl Into<String>) -> Self {
+        let call_id = call_id.into();
+        self.call_id = (!call_id.is_empty()).then_some(call_id);
+        self
+    }
+
+    /// The call id the model chose for this invocation, as the function loop
+    /// recorded it. Unlike `metadata["call_id"]`, middleware cannot rewrite
+    /// it.
+    pub fn call_id(&self) -> Option<&str> {
+        self.call_id.as_deref()
     }
 
     /// Builder: record the dispatching loop's `include_detailed_errors`.

@@ -61,6 +61,17 @@ azure-documentdb = ["dep:agent-framework-azure-documentdb", "experimental-vector
 copilotstudio = ["dep:agent-framework-copilotstudio"]
 purview = ["dep:agent-framework-purview"]
 tools = ["dep:agent-framework-tools"]
+# Owned agent processes and a shutdown that leaves none of their helpers behind.
+sandbox = ["dep:agent-framework-sandbox"]
+# Coding agents over the Agent Client Protocol (Codex, Claude Code, Copilot,
+# Gemini CLI, Antigravity) on their own sign-in. Implies `sandbox`.
+acp = ["dep:agent-framework-acp", "sandbox"]
+# Model routing: policy filters, pins, ranking, bounded exploration.
+router = ["dep:agent-framework-router"]
+# Verification results and ratings as routing scores. Implies `router`.
+learning = ["dep:agent-framework-learning", "router"]
+# The host-supplied code-intelligence interface and its agent tools.
+code = ["dep:agent-framework-code"]
 # GenAI metrics (token-usage / operation-duration / function-invocation
 # histograms) via the opentelemetry API crate — see agent-framework-core's
 # observability module docs.
@@ -99,10 +110,14 @@ experimental-computer-use = [
 experimental-fides = ["agent-framework-core/experimental-fides", "agent-framework-mcp?/fides"]
 # File-based skills: SKILL.md discovery (`SkillsProvider::from_paths`).
 file-skills = ["agent-framework-core/file-skills"]
-experimental-harness = ["agent-framework-core/experimental-harness"]
+experimental-harness = [
+    "agent-framework-core/experimental-harness",
+    "agent-framework-learning?/experimental-harness",
+]
 experimental-evals = [
     "agent-framework-core/experimental-evals",
     "agent-framework-foundry?/evals",
+    "agent-framework-learning?/experimental-evals",
 ]
 experimental-session-store = [
     "agent-framework-core/experimental-session-store",
@@ -158,6 +173,11 @@ full = [
     "copilotstudio",
     "purview",
     "tools",
+    "sandbox",
+    "acp",
+    "router",
+    "learning",
+    "code",
 ]
 
 [dependencies]
@@ -192,6 +212,11 @@ agent-framework-sql-server = { workspace = true, optional = true }
 agent-framework-copilotstudio = { workspace = true, optional = true }
 agent-framework-purview = { workspace = true, optional = true }
 agent-framework-tools = { workspace = true, optional = true }
+agent-framework-sandbox = { workspace = true, optional = true }
+agent-framework-acp = { workspace = true, optional = true }
+agent-framework-router = { workspace = true, optional = true }
+agent-framework-learning = { workspace = true, optional = true }
+agent-framework-code = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

@@ -1,0 +1,342 @@
+//! JSON-RPC 2.0 over newline-delimited JSON, both directions at once.
+//!
+//! The reader handles each incoming message before reading the next:
+//! notifications are dispatched synchronously, so every `session/update`
+//! that precedes a response has been routed by the time that response
+//! resolves. Incoming requests are dispatched synchronously too (so a
+//! handler can record what it needs in order) and then answered from a task
+//! of their own, so a slow host decision never stalls the stream.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use agent_framework_sandbox::{BoxedRead, BoxedWrite};
+use futures::future::BoxFuture;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{oneshot, Mutex, Notify};
+
+use crate::error::{AcpError, RpcError};
+use crate::schema::error_codes;
+
+/// How much of the agent's standard error is kept for error messages.
+const STDERR_TAIL: usize = 4096;
+
+/// What the connection hands incoming traffic to.
+pub(crate) trait Dispatcher: Send + Sync + 'static {
+    /// A notification. Called on the reader, in arrival order.
+    fn notification(&self, method: &str, params: Value);
+
+    /// A request. Called on the reader, in arrival order, so bookkeeping
+    /// done before returning sees messages in order; the returned future
+    /// runs on its own task.
+    fn request(&self, method: &str, params: Value) -> BoxFuture<'static, Result<Value, RpcError>>;
+}
+
+type Pending = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>>;
+type Writer = Arc<Mutex<Option<BoxedWrite>>>;
+/// Incoming requests still being answered, by their id as JSON text.
+type Inflight = Arc<StdMutex<HashMap<String, tokio::task::AbortHandle>>>;
+
+pub(crate) struct RpcConnection {
+    writer: Writer,
+    pending: Pending,
+    inflight: Inflight,
+    next_id: AtomicU64,
+    closed: Arc<AtomicBool>,
+    closed_notify: Arc<Notify>,
+    stderr: Arc<StdMutex<String>>,
+}
+
+async fn write_message(writer: &Writer, message: &Value) -> Result<(), AcpError> {
+    let mut guard = writer.lock().await;
+    let Some(stream) = guard.as_mut() else {
+        return Err(AcpError::ShutDown);
+    };
+    let mut line = message.to_string();
+    line.push('\n');
+    let result = async {
+        stream.write_all(line.as_bytes()).await?;
+        stream.flush().await
+    }
+    .await;
+    result.map_err(|_| AcpError::ConnectionClosed {
+        stderr: String::new(),
+    })
+}
+
+fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl RpcConnection {
+    /// Start reading `stdout` (and `stderr`, for diagnostics) and writing
+    /// to `stdin`.
+    pub fn start(
+        stdin: BoxedWrite,
+        stdout: BoxedRead,
+        stderr: Option<BoxedRead>,
+        dispatcher: Arc<dyn Dispatcher>,
+    ) -> Arc<Self> {
+        let connection = Arc::new(Self {
+            writer: Arc::new(Mutex::new(Some(stdin))),
+            pending: Arc::new(StdMutex::new(HashMap::new())),
+            inflight: Arc::new(StdMutex::new(HashMap::new())),
+            next_id: AtomicU64::new(0),
+            closed: Arc::new(AtomicBool::new(false)),
+            closed_notify: Arc::new(Notify::new()),
+            stderr: Arc::new(StdMutex::new(String::new())),
+        });
+        if let Some(mut pipe) = stderr {
+            let tail = connection.stderr.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = pipe.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let chunk = String::from_utf8_lossy(&buf[..n]);
+                    tracing::debug!(target: "agent_framework::acp", stderr = %chunk);
+                    let mut t = lock(&tail);
+                    t.push_str(&chunk);
+                    if t.len() > STDERR_TAIL {
+                        let mut cut = t.len() - STDERR_TAIL;
+                        while !t.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        t.drain(..cut);
+                    }
+                }
+            });
+        }
+        let reader = ReaderState {
+            writer: connection.writer.clone(),
+            pending: connection.pending.clone(),
+            inflight: connection.inflight.clone(),
+            closed: connection.closed.clone(),
+            closed_notify: connection.closed_notify.clone(),
+            dispatcher,
+        };
+        tokio::spawn(reader.run(stdout));
+        connection
+    }
+
+    /// The tail of the agent's standard error.
+    pub fn stderr_tail(&self) -> String {
+        lock(&self.stderr).trim().to_string()
+    }
+
+    fn closed_error(&self) -> AcpError {
+        AcpError::ConnectionClosed {
+            stderr: self.stderr_tail(),
+        }
+    }
+
+    /// Whether the agent's output has ended.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Send a request and wait for its response, for at most `timeout`.
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, AcpError> {
+        let response = self.send_request(method, params).await?;
+        let outcome = match timeout {
+            Some(limit) => match tokio::time::timeout(limit, response.rx).await {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    lock(&self.pending).remove(&response.id);
+                    return Err(AcpError::Timeout(method.to_string()));
+                }
+            },
+            None => response.rx.await,
+        };
+        match outcome {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => Err(AcpError::rpc(method, error)),
+            Err(_) => Err(self.closed_error()),
+        }
+    }
+
+    /// Send a request now; its response arrives on the returned receiver.
+    pub async fn send_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<PendingResponse, AcpError> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        lock(&self.pending).insert(id, tx);
+        // The reader marks the connection closed before failing what is
+        // pending, so either it sees this entry or this sees the mark.
+        if self.is_closed() {
+            lock(&self.pending).remove(&id);
+            return Err(self.closed_error());
+        }
+        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        if let Err(error) = write_message(&self.writer, &message).await {
+            lock(&self.pending).remove(&id);
+            return Err(match error {
+                AcpError::ConnectionClosed { .. } => self.closed_error(),
+                other => other,
+            });
+        }
+        Ok(PendingResponse { id, rx })
+    }
+
+    /// Send a notification.
+    pub async fn notify(&self, method: &str, params: Value) -> Result<(), AcpError> {
+        let message = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        write_message(&self.writer, &message).await
+    }
+
+    /// Close the agent's input. Further writes fail with
+    /// [`AcpError::ShutDown`].
+    pub async fn close_input(&self) {
+        if let Some(mut stream) = self.writer.lock().await.take() {
+            let _ = stream.shutdown().await;
+        }
+    }
+
+    /// Wait for the agent's output to end, for at most `limit`. Returns
+    /// whether it did.
+    pub async fn wait_closed(&self, limit: Duration) -> bool {
+        let wait = async {
+            loop {
+                let notified = self.closed_notify.notified();
+                if self.is_closed() {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(limit, wait).await.is_ok()
+    }
+}
+
+pub(crate) struct PendingResponse {
+    id: u64,
+    pub rx: oneshot::Receiver<Result<Value, RpcError>>,
+}
+
+struct ReaderState {
+    writer: Writer,
+    pending: Pending,
+    inflight: Inflight,
+    closed: Arc<AtomicBool>,
+    closed_notify: Arc<Notify>,
+    dispatcher: Arc<dyn Dispatcher>,
+}
+
+impl ReaderState {
+    async fn run(self, stdout: BoxedRead) {
+        let mut lines = BufReader::new(stdout).lines();
+        loop {
+            let line = match lines.next_line().await {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::debug!(target: "agent_framework::acp", %error, "agent output failed");
+                    break;
+                }
+            };
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(message) = serde_json::from_str::<Value>(line) else {
+                tracing::debug!(target: "agent_framework::acp", "skipping non-JSON agent output");
+                continue;
+            };
+            self.handle(message);
+        }
+        self.closed.store(true, Ordering::SeqCst);
+        let waiting: Vec<_> = lock(&self.pending).drain().collect();
+        drop(waiting);
+        let running: Vec<_> = lock(&self.inflight).drain().map(|(_, h)| h).collect();
+        for handle in running {
+            handle.abort();
+        }
+        self.closed_notify.notify_waiters();
+    }
+
+    fn handle(&self, message: Value) {
+        let id = message.get("id").filter(|id| !id.is_null()).cloned();
+        match (message.get("method").and_then(Value::as_str), id) {
+            (Some(method), Some(id)) => self.incoming_request(method, id, &message),
+            (Some("$/cancel_request"), None) => {
+                if let Some(id) = message.pointer("/params/requestId") {
+                    self.cancel_incoming(id.clone());
+                }
+            }
+            (Some(method), None) => {
+                let params = message.get("params").cloned().unwrap_or(Value::Null);
+                self.dispatcher.notification(method, params);
+            }
+            (None, Some(id)) => {
+                let Some(id) = id.as_u64() else {
+                    tracing::debug!(target: "agent_framework::acp", %id, "response to an unknown id");
+                    return;
+                };
+                let Some(sender) = lock(&self.pending).remove(&id) else {
+                    return;
+                };
+                let outcome = match message.get("error") {
+                    Some(error) if !error.is_null() => Err(RpcError::from_wire(error)),
+                    _ => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                };
+                let _ = sender.send(outcome);
+            }
+            (None, None) => {
+                tracing::debug!(target: "agent_framework::acp", "skipping a message with neither method nor id");
+            }
+        }
+    }
+
+    fn incoming_request(&self, method: &str, id: Value, message: &Value) {
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let answer = self.dispatcher.request(method, params);
+        let key = id.to_string();
+        let writer = self.writer.clone();
+        let inflight = self.inflight.clone();
+        let task_key = key.clone();
+        // Registered under the lock before the task can finish and claim it.
+        let mut running = lock(&self.inflight);
+        let task = tokio::spawn(async move {
+            let outcome = answer.await;
+            // Whoever removes the entry answers: this task, or a
+            // `$/cancel_request` that got there first.
+            if lock(&inflight).remove(&task_key).is_none() {
+                return;
+            }
+            let reply = match outcome {
+                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error.to_wire()}),
+            };
+            let _ = write_message(&writer, &reply).await;
+        });
+        running.insert(key, task.abort_handle());
+    }
+
+    fn cancel_incoming(&self, id: Value) {
+        let Some(handle) = lock(&self.inflight).remove(&id.to_string()) else {
+            return;
+        };
+        handle.abort();
+        let writer = self.writer.clone();
+        tokio::spawn(async move {
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": RpcError::new(error_codes::REQUEST_CANCELLED, "request cancelled").to_wire(),
+            });
+            let _ = write_message(&writer, &reply).await;
+        });
+    }
+}

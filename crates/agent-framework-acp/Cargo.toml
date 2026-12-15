@@ -1,0 +1,45 @@
+[package]
+name = "agent-framework-acp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "Agent Client Protocol (ACP) client for agent-framework-rs: run signed-in coding agents (Codex, Claude Code, Copilot, Gemini, Antigravity) with host-decided permissions and owned processes"
+
+[[bin]]
+# A deterministic, credential-free ACP agent for host integration tests.
+name = "af-acp-fake-agent"
+path = "src/bin/af-acp-fake-agent.rs"
+test = false
+doc = false
+
+[dependencies]
+agent-framework-core = { workspace = true }
+agent-framework-sandbox = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# The fake agent's detached helper (setsid) and its SIGTERM-ignoring mode.
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }

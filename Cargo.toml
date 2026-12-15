@@ -33,6 +33,11 @@ members = [
     "crates/agent-framework-copilotstudio",
     "crates/agent-framework-purview",
     "crates/agent-framework-tools",
+    "crates/agent-framework-sandbox",
+    "crates/agent-framework-acp",
+    "crates/agent-framework-router",
+    "crates/agent-framework-learning",
+    "crates/agent-framework-code",
     "crates/agent-framework",
     "examples",
     "xtask",
@@ -167,6 +172,11 @@ agent-framework-cosmos = { path = "crates/agent-framework-cosmos", version = "0.
 agent-framework-copilotstudio = { path = "crates/agent-framework-copilotstudio", version = "0.17.1" }
 agent-framework-purview = { path = "crates/agent-framework-purview", version = "0.17.1" }
 agent-framework-tools = { path = "crates/agent-framework-tools", version = "0.17.1" }
+agent-framework-sandbox = { path = "crates/agent-framework-sandbox", version = "0.17.1" }
+agent-framework-acp = { path = "crates/agent-framework-acp", version = "0.17.1" }
+agent-framework-router = { path = "crates/agent-framework-router", version = "0.17.1" }
+agent-framework-learning = { path = "crates/agent-framework-learning", version = "0.17.1" }
+agent-framework-code = { path = "crates/agent-framework-code", version = "0.17.1" }
 
 [profile.release]
 opt-level = 3

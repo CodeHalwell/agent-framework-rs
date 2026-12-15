@@ -7,6 +7,87 @@ may break APIs).
 
 ## [Unreleased]
 
+Subscription coding agents over the Agent Client Protocol, with process
+ownership, routing and feedback underneath them (#73). Five new crates,
+each behind its own umbrella feature. Live providers were not exercised in
+CI; the ACP crate ships a scripted fake agent so everything here is tested
+without credentials, and `acp_live_check` is the opt-in run against real
+agents.
+
+### Added
+
+- **`agent-framework-acp`**: a client for the Agent Client Protocol (v1)
+  over stdio. `AcpClient` launches an agent, negotiates capabilities and
+  authenticates; `AcpSession` creates, loads or resumes a session, selects
+  an exact model and mode (through config options, or the older
+  `set_model` / `set_mode` methods), streams message, thought, plan and
+  tool-call updates, cancels and closes. A model the agent does not offer,
+  a selection it ignores, a selection interrupted by the agent exiting and
+  an `auth_required` answer are each a distinct `AcpError`, never a silent
+  fallback. Permission requests go to a host `PermissionHandler` with the
+  session id, tool call id, tool name, arguments, locations and options;
+  the default refuses everything. Denial is honoured, a one-time grant is
+  not reused, cancelling a turn answers a pending request as cancelled, and
+  a tool call that has already finished is never put to the host again,
+  including when the agent replays history after `session/load` (each
+  answer is recorded with its `DecisionSource`). File-system requests are
+  confined to the session's root (`RootedFileSystem`).
+  `AcpAgent` wraps a session as a `SupportsAgentRun` agent.
+  `providers` holds launch presets for Codex, Claude Code, Copilot, Gemini
+  and Antigravity; `fake_agent` and the `af-acp-fake-agent` binary are a
+  deterministic agent for tests. Umbrella feature `acp`.
+- **`agent-framework-sandbox`**: process ownership behind a pluggable
+  `ExecutionBoundary`. `LocalProcessBoundary` starts each agent in its own
+  process group with an owner token, and on shutdown closes stdin, waits a
+  bounded grace, then signals and reaps every process carrying that token,
+  including helpers that detached from the group. Processes are tracked by
+  (pid, start time), so a reused pid is never signalled, and another
+  session's processes are left alone. `ShutdownReport` lists any survivors.
+  It isolates nothing; see `SCOPE.md`. Umbrella feature `sandbox`.
+- **`agent-framework-router`**: choose a provider and model for a task.
+  Candidates are filtered by billing (`Policy::subscription_only` never
+  falls back to a paid API or a local model), availability, required
+  capabilities and allow/deny lists; a pin wins or fails loudly; the rest
+  are ranked by a `ScoreSource`, with optional bounded, seeded exploration.
+  Every `Selection` records why each candidate was excluded or ranked
+  (`Selection::explain`). `RunJournal` records attempts and edit claims on
+  disk, so a run recovered after a crash knows which edits already landed
+  and does not apply them twice. Umbrella feature `router`.
+- **`agent-framework-learning`**: verification results and ratings, kept
+  apart and keyed by workspace, task class, provider, model and run.
+  Replayed signals are deduplicated, unverified runs are not scored, and
+  simulated ratings are excluded unless asked for. `LearningStore::scores`
+  feeds the router, so a rating moves the next route for that task class
+  and no other. Model guidance is versioned and can be inspected, activated,
+  reverted or disabled; a workspace can opt out, and any scope can be
+  reset. With `experimental-evals` or `experimental-harness`, evaluation
+  results and judge verdicts convert into verifications. Umbrella feature
+  `learning`.
+- **`agent-framework-code`**: a host-supplied `CodeIntelligence` interface
+  for symbols, references, dependency edges, diagnostics and semantic
+  search, every answer tied to a source location and a revision id (a
+  stale revision is an error, not a quiet answer). `InMemoryCodeIndex` for
+  tests, and `code_tools` exposes it as agent tools. Umbrella feature
+  `code`.
+- `FunctionInvocationContext::call_id`, the call id the model chose.
+- Examples `acp_coding_router` (credential-free: route, run, verify, rate,
+  re-route) and `acp_live_check` (opt-in with `AF_ACP_LIVE=1`: repairs a
+  dependency scheduler and a transfer ledger with each signed-in agent,
+  verifies on a fresh copy and reports models, approvals, score changes and
+  surviving processes).
+
+### Fixed
+
+- A superseded approval request (one whose id is reused by a later
+  request) is dropped during normalisation instead of being left as a call
+  with no answer, which providers reject (#40).
+- A hosted MCP approval whose call has already completed on the service is
+  treated as settled: it is not collected as pending, not replayed as a
+  local call and not rewritten into a function result (#43).
+- Agent hooks report the model's call id on both halves of a tool
+  invocation. It travels in invocation state that middleware cannot
+  change, rather than in metadata it could overwrite (#45).
+
 ## [0.17.1] — 2026-12-15
 
 Upstream drift from `619153ce` to `b9385bb7` (2026-12-12), recorded in

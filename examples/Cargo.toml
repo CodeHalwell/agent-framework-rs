@@ -432,3 +432,11 @@ path = "mcp/mcp_http_transport.rs"
 [[example]]
 name = "a2a_task_lifecycle"
 path = "a2a/a2a_task_lifecycle.rs"
+
+[[example]]
+name = "acp_coding_router"
+path = "coding/acp_coding_router.rs"
+
+[[example]]
+name = "acp_live_check"
+path = "coding/acp_live_check.rs"

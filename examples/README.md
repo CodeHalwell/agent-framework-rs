@@ -232,6 +232,17 @@ calls.
 | `declarative_agent` | Load a `Agent` from an official-schema YAML spec via `DeclarativeLoader` | offline (canned fallback; `OPENAI_API_KEY` optional) |
 | `declarative_workflow` | Load a `Workflow` from a Rust-native spec: orchestration shorthand and an explicit graph | offline |
 
+## Coding agents (`coding/`)
+
+Coding agents that are already signed in on the machine (Codex, Claude Code,
+GitHub Copilot, Gemini CLI, Antigravity), driven over the Agent Client
+Protocol, routed by policy and learned evidence.
+
+| Example | Shows | Requires |
+| --- | --- | --- |
+| `acp_coding_router` | A subscription-only `Router` picks a candidate, an ACP session runs on its exact model with host-decided approvals, a `RunJournal` claims the edit, an independent check and a rating feed a `LearningStore`, and the next route for that task class changes | offline (relaunches itself as the crate's fake ACP agent) |
+| `acp_live_check` | Two repair fixtures (a dependency scheduler, an atomic ledger transfer) for every installed agent; each patch applied to a fresh fixture and verified there; reports selected and reported models, approvals, score changes and surviving processes, and fails on a duplicate approval prompt or a leaked process | `AF_ACP_LIVE=1` and signed-in agents (skips otherwise) |
+
 ## Compliance (`compliance/`)
 
 | Example | Shows | Requires |
@@ -240,5 +251,5 @@ calls.
 
 ---
 
-101 examples total. See the root [`README.md`](../README.md) for the
+103 examples total. See the root [`README.md`](../README.md) for the
 project-level overview, feature-flag table, and workspace layout.

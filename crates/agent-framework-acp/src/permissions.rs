@@ -1,0 +1,536 @@
+//! Host decisions on the agent's permission requests.
+//!
+//! The agent asks before it runs a tool (`session/request_permission`). The
+//! host answers through a [`PermissionHandler`]; this module keeps the
+//! ledger that makes those answers safe to give:
+//!
+//! - **Stable identity.** The handler sees a [`PermissionRequest`] built
+//!   from the wire before it runs, by shared reference, and the answer is
+//!   applied to the request it was built from. Nothing the handler does can
+//!   move a decision onto another call.
+//! - **One decision per call.** A second request for a call already decided
+//!   gets the same answer without asking again; a request arriving while an
+//!   earlier one for the same call is still with the host joins it, so both
+//!   receive the one answer and neither is left unanswered.
+//! - **No re-approval of finished work.** A request for a call the agent
+//!   has already reported completed or failed (including one replayed from
+//!   history by `session/load`) is refused without asking: replaying a
+//!   result must never run the tool again.
+//! - **Never widened.** A decision is mapped to an option of the same or
+//!   narrower scope; if the agent offers none, the answer is `cancelled`.
+//! - **Cancellation.** Cancelling a turn answers every request still with
+//!   the host `cancelled`, as the protocol requires.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
+
+use async_trait::async_trait;
+use futures::future::{BoxFuture, FutureExt, Shared};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::watch;
+
+use crate::error::RpcError;
+use crate::schema::{
+    permission_outcome, PermissionOption, PermissionOptionKind, SessionUpdate, ToolCallFields,
+    ToolCallLocation, ToolCallStatus, ToolKind,
+};
+
+/// The host's answer to a permission request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecision {
+    /// Run this call.
+    AllowOnce,
+    /// Run this call, and let the agent run others like it without asking.
+    AllowAlways,
+    /// Do not run this call.
+    RejectOnce,
+    /// Do not run this call or others like it.
+    RejectAlways,
+    /// Answer `cancelled`: the turn is being abandoned.
+    Cancel,
+}
+
+impl PermissionDecision {
+    /// Whether this lets the call run.
+    pub fn allows(self) -> bool {
+        matches!(
+            self,
+            PermissionDecision::AllowOnce | PermissionDecision::AllowAlways
+        )
+    }
+}
+
+/// A permission request, as the host sees it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PermissionRequest {
+    /// The session asking.
+    pub session_id: String,
+    /// The call's id, stable for the session.
+    pub tool_call_id: String,
+    /// The tool's name, when the agent gives it.
+    pub tool_name: Option<String>,
+    /// A display title for this invocation.
+    pub title: Option<String>,
+    /// What the call does.
+    pub kind: Option<ToolKind>,
+    /// The call's arguments, as the agent sent them.
+    pub arguments: Option<Value>,
+    /// Files the call touches.
+    pub locations: Vec<ToolCallLocation>,
+    /// The answers on offer, which also tell the scope a grant can have.
+    pub options: Vec<PermissionOption>,
+}
+
+impl PermissionRequest {
+    /// Whether `decision` can be given without widening it.
+    pub fn offers(&self, decision: PermissionDecision) -> bool {
+        decision == PermissionDecision::Cancel || choose(decision, &self.options).is_some()
+    }
+}
+
+/// Decides the agent's permission requests on the host's behalf.
+#[async_trait]
+pub trait PermissionHandler: Send + Sync {
+    /// Decide one request. The request is final: the decision applies to
+    /// this call and no other.
+    async fn decide(&self, request: &PermissionRequest) -> PermissionDecision;
+}
+
+/// Refuses every request (once). The default: an agent run without a
+/// handler can read and think, but not act.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RejectAll;
+
+#[async_trait]
+impl PermissionHandler for RejectAll {
+    async fn decide(&self, _request: &PermissionRequest) -> PermissionDecision {
+        PermissionDecision::RejectOnce
+    }
+}
+
+/// Allows every request once. For trusted fixtures and tests.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AllowOnceAll;
+
+#[async_trait]
+impl PermissionHandler for AllowOnceAll {
+    async fn decide(&self, _request: &PermissionRequest) -> PermissionDecision {
+        PermissionDecision::AllowOnce
+    }
+}
+
+/// A handler from an async closure.
+pub struct PermissionFn<F>(pub F);
+
+#[async_trait]
+impl<F, Fut> PermissionHandler for PermissionFn<F>
+where
+    F: Fn(PermissionRequest) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = PermissionDecision> + Send,
+{
+    async fn decide(&self, request: &PermissionRequest) -> PermissionDecision {
+        (self.0)(request.clone()).await
+    }
+}
+
+/// How an answer was reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionSource {
+    /// The host's handler decided (one prompt).
+    Host,
+    /// The call was already decided; the earlier answer was repeated.
+    Repeated,
+    /// A request for the same call was already with the host; this one
+    /// received the same answer.
+    Joined,
+    /// The call had already finished (or was replayed as finished), so it
+    /// was refused without asking.
+    Finished,
+    /// The turn was cancelled while the host was deciding.
+    Cancelled,
+}
+
+/// One answered permission request, for the host's record.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PermissionRecord {
+    /// The session.
+    pub session_id: String,
+    /// The call.
+    pub tool_call_id: String,
+    /// The tool's name, when given.
+    pub tool_name: Option<String>,
+    /// What the call does.
+    pub kind: Option<ToolKind>,
+    /// The decision, when one was reached.
+    pub decision: Option<PermissionDecision>,
+    /// The option answered, or `None` for `cancelled`.
+    pub option: Option<PermissionOptionKind>,
+    /// How the answer was reached.
+    pub source: DecisionSource,
+}
+
+/// Map a decision onto an offered option, never widening it.
+fn choose(decision: PermissionDecision, options: &[PermissionOption]) -> Option<&PermissionOption> {
+    use PermissionOptionKind as K;
+    let find = |kind: K| options.iter().find(|o| o.kind == kind);
+    match decision {
+        PermissionDecision::AllowOnce => find(K::AllowOnce),
+        PermissionDecision::AllowAlways => find(K::AllowAlways).or_else(|| find(K::AllowOnce)),
+        PermissionDecision::RejectOnce => find(K::RejectOnce),
+        PermissionDecision::RejectAlways => find(K::RejectAlways).or_else(|| find(K::RejectOnce)),
+        PermissionDecision::Cancel => None,
+    }
+}
+
+type Decision = Shared<BoxFuture<'static, (PermissionDecision, bool)>>;
+
+#[derive(Default)]
+struct Ledger {
+    /// Each call's last reported status.
+    status: HashMap<String, ToolCallStatus>,
+    /// Calls decided, and how.
+    decided: HashMap<String, PermissionDecision>,
+    /// Decisions still with the host.
+    pending: HashMap<String, Decision>,
+    log: Vec<PermissionRecord>,
+}
+
+struct SessionLedger {
+    ledger: StdMutex<Ledger>,
+    /// Bumped on cancellation; pending decisions watch it.
+    cancel: watch::Sender<u64>,
+}
+
+impl Default for SessionLedger {
+    fn default() -> Self {
+        Self {
+            ledger: StdMutex::new(Ledger::default()),
+            cancel: watch::channel(0).0,
+        }
+    }
+}
+
+fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The permission ledger for one connection, keyed by session.
+pub(crate) struct PermissionBroker {
+    handler: Arc<dyn PermissionHandler>,
+    sessions: StdMutex<HashMap<String, Arc<SessionLedger>>>,
+}
+
+impl PermissionBroker {
+    pub fn new(handler: Arc<dyn PermissionHandler>) -> Self {
+        Self {
+            handler,
+            sessions: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn session(&self, session_id: &str) -> Arc<SessionLedger> {
+        lock(&self.sessions)
+            .entry(session_id.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// Record a tool call's progress from a session update.
+    pub fn observe(&self, session_id: &str, update: &SessionUpdate) {
+        let Some(fields) = update.tool_call() else {
+            return;
+        };
+        let Some(status) = fields.status else {
+            return;
+        };
+        let session = self.session(session_id);
+        let mut ledger = lock(&session.ledger);
+        let entry = ledger
+            .status
+            .entry(fields.tool_call_id.clone())
+            .or_insert(status);
+        // A finished call stays finished, whatever arrives later.
+        if !entry.is_terminal() {
+            *entry = status;
+        }
+    }
+
+    /// Answer every request still with the host `cancelled`.
+    pub fn cancel_session(&self, session_id: &str) {
+        let session = self.session(session_id);
+        session.cancel.send_modify(|generation| *generation += 1);
+    }
+
+    /// Answer every pending request in every session `cancelled`.
+    pub fn cancel_all(&self) {
+        let sessions: Vec<_> = lock(&self.sessions).values().cloned().collect();
+        for session in sessions {
+            session.cancel.send_modify(|generation| *generation += 1);
+        }
+    }
+
+    /// The answered requests for a session, in order.
+    pub fn log(&self, session_id: &str) -> Vec<PermissionRecord> {
+        let session = self.session(session_id);
+        let log = lock(&session.ledger).log.clone();
+        log
+    }
+
+    /// Handle a `session/request_permission` request. The bookkeeping that
+    /// depends on order happens now; the returned future waits for the host.
+    pub fn request(&self, params: Value) -> BoxFuture<'static, Result<Value, RpcError>> {
+        let parsed = match parse_request(params) {
+            Ok(parsed) => parsed,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
+        let session = self.session(&parsed.session_id);
+        let mut ledger = lock(&session.ledger);
+        let call = parsed.tool_call_id.clone();
+        let record = |decision: Option<PermissionDecision>,
+                      option: Option<&PermissionOption>,
+                      source: DecisionSource| PermissionRecord {
+            session_id: parsed.session_id.clone(),
+            tool_call_id: call.clone(),
+            tool_name: parsed.tool_name.clone(),
+            kind: parsed.kind,
+            decision,
+            option: option.map(|o| o.kind),
+            source,
+        };
+
+        if ledger.status.get(&call).is_some_and(|s| s.is_terminal()) {
+            let refusal = choose(PermissionDecision::RejectOnce, &parsed.options);
+            let entry = record(
+                Some(PermissionDecision::RejectOnce),
+                refusal,
+                DecisionSource::Finished,
+            );
+            ledger.log.push(entry);
+            tracing::warn!(
+                target: "agent_framework::acp",
+                session = %parsed.session_id,
+                call = %call,
+                "refused a permission request for a call that has already finished"
+            );
+            let reply = permission_outcome(refusal.map(|o| o.option_id.as_str()));
+            return Box::pin(async move { Ok(reply) });
+        }
+
+        if let Some(&decision) = ledger.decided.get(&call) {
+            let option = choose(decision, &parsed.options);
+            ledger
+                .log
+                .push(record(Some(decision), option, DecisionSource::Repeated));
+            let reply = permission_outcome(option.map(|o| o.option_id.as_str()));
+            return Box::pin(async move { Ok(reply) });
+        }
+
+        let (decision, source) = match ledger.pending.get(&call) {
+            Some(existing) => (existing.clone(), DecisionSource::Joined),
+            None => {
+                let handler = self.handler.clone();
+                let mut cancelled = session.cancel.subscribe();
+                cancelled.borrow_and_update();
+                let request = parsed.clone();
+                let future: BoxFuture<'static, (PermissionDecision, bool)> = Box::pin(async move {
+                    tokio::select! {
+                        decision = handler.decide(&request) => (decision, false),
+                        _ = cancelled.changed() => (PermissionDecision::Cancel, true),
+                    }
+                });
+                let shared = future.shared();
+                ledger.pending.insert(call.clone(), shared.clone());
+                (shared, DecisionSource::Host)
+            }
+        };
+        drop(ledger);
+
+        Box::pin(async move {
+            let (decision, was_cancelled) = decision.await;
+            let option = choose(decision, &parsed.options);
+            let source = if was_cancelled {
+                DecisionSource::Cancelled
+            } else {
+                source
+            };
+            let mut ledger = lock(&session.ledger);
+            if source == DecisionSource::Host {
+                ledger.pending.remove(&call);
+                if !was_cancelled {
+                    ledger.decided.insert(call.clone(), decision);
+                }
+            }
+            ledger.log.push(PermissionRecord {
+                session_id: parsed.session_id.clone(),
+                tool_call_id: call.clone(),
+                tool_name: parsed.tool_name.clone(),
+                kind: parsed.kind,
+                decision: Some(decision),
+                option: option.map(|o| o.kind),
+                source,
+            });
+            Ok(permission_outcome(option.map(|o| o.option_id.as_str())))
+        })
+    }
+}
+
+fn parse_request(params: Value) -> Result<PermissionRequest, RpcError> {
+    let session_id = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params("missing sessionId"))?
+        .to_string();
+    // Version 1 puts the call under `toolCall`; later revisions under
+    // `subject.toolCall`.
+    let call = params
+        .get("toolCall")
+        .or_else(|| params.pointer("/subject/toolCall"))
+        .cloned()
+        .ok_or_else(|| RpcError::invalid_params("missing toolCall"))?;
+    let fields: ToolCallFields = serde_json::from_value(call)
+        .map_err(|e| RpcError::invalid_params(format!("invalid toolCall: {e}")))?;
+    if fields.tool_call_id.is_empty() {
+        return Err(RpcError::invalid_params("missing toolCallId"));
+    }
+    let options: Vec<PermissionOption> = params
+        .get("options")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| RpcError::invalid_params(format!("invalid options: {e}")))?
+        .unwrap_or_default();
+    Ok(PermissionRequest {
+        session_id,
+        tool_name: fields.tool_name(),
+        tool_call_id: fields.tool_call_id,
+        title: fields.title,
+        kind: fields.kind,
+        arguments: fields.raw_input,
+        locations: fields.locations.unwrap_or_default(),
+        options,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn options() -> Value {
+        json!([
+            {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+            {"optionId": "no", "name": "Reject", "kind": "reject_once"},
+        ])
+    }
+
+    fn request(call: &str) -> Value {
+        json!({
+            "sessionId": "s",
+            "toolCall": {"toolCallId": call, "title": "Edit", "kind": "edit", "rawInput": {"path": "a"}},
+            "options": options(),
+        })
+    }
+
+    struct Counting(AtomicUsize, PermissionDecision);
+
+    #[async_trait]
+    impl PermissionHandler for Counting {
+        async fn decide(&self, _request: &PermissionRequest) -> PermissionDecision {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            self.1
+        }
+    }
+
+    fn selected(reply: &Value) -> Option<&str> {
+        reply.pointer("/outcome/optionId").and_then(Value::as_str)
+    }
+
+    #[tokio::test]
+    async fn concurrent_duplicates_share_one_host_decision() {
+        let handler = Arc::new(Counting(AtomicUsize::new(0), PermissionDecision::AllowOnce));
+        let broker = PermissionBroker::new(handler.clone());
+        let first = broker.request(request("c1"));
+        let second = broker.request(request("c1"));
+        let (a, b) = tokio::join!(first, second);
+        assert_eq!(selected(&a.unwrap()), Some("yes"));
+        assert_eq!(selected(&b.unwrap()), Some("yes"));
+        assert_eq!(handler.0.load(Ordering::SeqCst), 1);
+        let again = broker.request(request("c1")).await.unwrap();
+        assert_eq!(selected(&again), Some("yes"));
+        assert_eq!(handler.0.load(Ordering::SeqCst), 1, "no second prompt");
+        let sources: Vec<_> = broker.log("s").iter().map(|r| r.source).collect();
+        assert!(sources.contains(&DecisionSource::Joined));
+        assert!(sources.contains(&DecisionSource::Repeated));
+    }
+
+    #[tokio::test]
+    async fn finished_calls_are_refused_without_asking() {
+        let handler = Arc::new(Counting(AtomicUsize::new(0), PermissionDecision::AllowOnce));
+        let broker = PermissionBroker::new(handler.clone());
+        broker.observe(
+            "s",
+            &SessionUpdate::from_value(
+                json!({"sessionUpdate": "tool_call", "toolCallId": "done", "status": "completed"}),
+            ),
+        );
+        // A later "in progress" cannot reopen it.
+        broker.observe(
+            "s",
+            &SessionUpdate::from_value(
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": "done", "status": "in_progress"}),
+            ),
+        );
+        let reply = broker.request(request("done")).await.unwrap();
+        assert_eq!(selected(&reply), Some("no"));
+        assert_eq!(handler.0.load(Ordering::SeqCst), 0);
+        assert_eq!(broker.log("s")[0].source, DecisionSource::Finished);
+    }
+
+    #[tokio::test]
+    async fn cancelling_answers_pending_requests_cancelled() {
+        struct Never;
+        #[async_trait]
+        impl PermissionHandler for Never {
+            async fn decide(&self, _request: &PermissionRequest) -> PermissionDecision {
+                futures::future::pending().await
+            }
+        }
+        let broker = Arc::new(PermissionBroker::new(Arc::new(Never)));
+        let pending = broker.request(request("c1"));
+        let canceller = broker.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            canceller.cancel_session("s");
+        });
+        let reply = pending.await.unwrap();
+        assert_eq!(
+            reply.pointer("/outcome/outcome").and_then(Value::as_str),
+            Some("cancelled")
+        );
+        assert_eq!(broker.log("s")[0].source, DecisionSource::Cancelled);
+    }
+
+    #[test]
+    fn grants_are_never_widened() {
+        let only_always = vec![PermissionOption {
+            option_id: "always".into(),
+            name: String::new(),
+            kind: PermissionOptionKind::AllowAlways,
+        }];
+        assert!(choose(PermissionDecision::AllowOnce, &only_always).is_none());
+        let only_once = vec![PermissionOption {
+            option_id: "once".into(),
+            name: String::new(),
+            kind: PermissionOptionKind::AllowOnce,
+        }];
+        assert_eq!(
+            choose(PermissionDecision::AllowAlways, &only_once).map(|o| o.option_id.as_str()),
+            Some("once")
+        );
+    }
+}

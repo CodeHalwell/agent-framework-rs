@@ -1,0 +1,682 @@
+//! The session contract, end to end, against `af-acp-fake-agent`.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_framework_acp::schema::{SessionUpdate, StopReason, ToolCallStatus};
+use agent_framework_acp::{
+    AcpAgent, AcpClient, AcpError, AgentCommand, CloseOutcome, DecisionSource, PermissionDecision,
+    PermissionHandler, PermissionRequest, SelectionKind, SessionConfig, SessionEvent,
+    ShutdownPolicy, Timeouts,
+};
+use agent_framework_core::agent::SupportsAgentRun;
+use agent_framework_core::types::Message;
+use async_trait::async_trait;
+use futures::StreamExt;
+
+fn fake(scenarios: &[&str]) -> AgentCommand {
+    let mut command = AgentCommand::new(env!("CARGO_BIN_EXE_af-acp-fake-agent"));
+    for scenario in scenarios {
+        command = command.args(["--scenario", scenario]);
+    }
+    command
+}
+
+fn workspace(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("af-acp-{name}-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn quick() -> Timeouts {
+    Timeouts {
+        initialize: Duration::from_secs(20),
+        request: Duration::from_secs(20),
+        drain: Duration::from_secs(2),
+        shutdown: ShutdownPolicy {
+            exit_grace: Duration::from_secs(2),
+            term_grace: Duration::from_millis(500),
+        },
+        ..Timeouts::default()
+    }
+}
+
+/// Answers with a fixed decision and counts the prompts the host saw.
+struct Host {
+    decision: PermissionDecision,
+    prompts: AtomicUsize,
+}
+
+impl Host {
+    fn new(decision: PermissionDecision) -> Arc<Self> {
+        Arc::new(Self {
+            decision,
+            prompts: AtomicUsize::new(0),
+        })
+    }
+
+    fn prompts(&self) -> usize {
+        self.prompts.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl PermissionHandler for Host {
+    async fn decide(&self, request: &PermissionRequest) -> PermissionDecision {
+        assert!(!request.tool_call_id.is_empty());
+        self.prompts.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        self.decision
+    }
+}
+
+async fn connect(scenarios: &[&str], host: Arc<dyn PermissionHandler>) -> AcpClient {
+    AcpClient::builder(fake(scenarios))
+        .permission_handler(host)
+        .timeouts(quick())
+        .connect()
+        .await
+        .expect("the fake agent starts")
+}
+
+fn text_of(events: &[SessionEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|e| match &e.update {
+            SessionUpdate::AgentMessageChunk { content, .. } => content.as_text(),
+            _ => None,
+        })
+        .collect()
+}
+
+fn notes(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("notes.txt")).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_turn_streams_in_order_and_an_allowed_edit_lands() {
+    let dir = workspace("stream");
+    let host = Host::new(PermissionDecision::AllowOnce);
+    let client = connect(&[], host.clone()).await;
+    assert_eq!(client.agent_info().unwrap().name, "af-acp-fake-agent");
+    let session = client
+        .new_session(SessionConfig::new(&dir).model("fake-deep").mode("code"))
+        .await
+        .unwrap();
+    assert_eq!(session.selected_model().as_deref(), Some("fake-deep"));
+    assert_eq!(session.modes().unwrap().current.as_deref(), Some("code"));
+    assert_eq!(session.models().unwrap().ids(), ["fake-fast", "fake-deep"]);
+
+    let (events, outcome) = session
+        .prompt_text("add a line")
+        .await
+        .unwrap()
+        .collect_all()
+        .await
+        .unwrap();
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|e| match &e.update {
+            SessionUpdate::AgentThoughtChunk { .. } => "thought",
+            SessionUpdate::AgentMessageChunk { .. } => "message",
+            SessionUpdate::ToolCall(_) => "tool_call",
+            SessionUpdate::ToolCallUpdate(_) => "tool_call_update",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "thought",
+            "message",
+            "tool_call",
+            "tool_call_update",
+            "message"
+        ]
+    );
+    assert!(events.iter().all(|e| !e.replayed));
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+    assert_eq!(outcome.reported_model.as_deref(), Some("fake-deep"));
+    assert!(text_of(&events).contains("[fake-deep] Working on: add a line"));
+    assert_eq!(notes(&dir), "add a line\n");
+    assert_eq!(host.prompts(), 1);
+    let log = session.permission_log();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].source, DecisionSource::Host);
+    assert_eq!(log[0].tool_name.as_deref(), Some("write_file"));
+
+    let report = client.shutdown().await;
+    assert_eq!(
+        report.sessions,
+        [(session.id().to_string(), CloseOutcome::Acknowledged)]
+    );
+    assert!(report.drained);
+    assert!(report.process.exited_within_grace);
+    assert!(report.is_clean(), "{report:?}");
+}
+
+#[tokio::test]
+async fn a_denial_is_honoured() {
+    let dir = workspace("deny");
+    let client = connect(&[], Host::new(PermissionDecision::RejectOnce)).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let (events, outcome) = session
+        .prompt_text("do not write")
+        .await
+        .unwrap()
+        .collect_all()
+        .await
+        .unwrap();
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+    let failed = events.iter().any(|e| {
+        matches!(&e.update, SessionUpdate::ToolCallUpdate(f) if f.status == Some(ToolCallStatus::Failed))
+    });
+    assert!(failed);
+    assert!(!dir.join("notes.txt").exists());
+    assert_eq!(
+        session.permission_log()[0].option,
+        Some(agent_framework_acp::schema::PermissionOptionKind::RejectOnce)
+    );
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
+async fn the_default_handler_refuses() {
+    let dir = workspace("default");
+    let client = AcpClient::builder(fake(&[]))
+        .timeouts(quick())
+        .connect()
+        .await
+        .unwrap();
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    session
+        .prompt_text("x")
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert!(!dir.join("notes.txt").exists());
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_model_not_on_offer_is_refused_without_substitution() {
+    let dir = workspace("unsupported");
+    let client = connect(&[], Host::new(PermissionDecision::AllowOnce)).await;
+    let error = client
+        .new_session(SessionConfig::new(&dir).model("fake"))
+        .await
+        .unwrap_err();
+    match error {
+        AcpError::UnsupportedSelection {
+            kind,
+            requested,
+            available,
+        } => {
+            assert_eq!(kind, SelectionKind::Model);
+            assert_eq!(requested, "fake");
+            assert_eq!(available, ["fake-fast", "fake-deep"]);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
+async fn an_interrupted_model_selection_blocks_prompts_and_cleans_up() {
+    let dir = workspace("interrupted");
+    let client = connect(&["model-exit"], Host::new(PermissionDecision::AllowOnce)).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let error = session.select_model("fake-deep").await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AcpError::SelectionInterrupted {
+                kind: SelectionKind::Model,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    let refused = session.prompt_text("run anyway").await.unwrap_err();
+    assert!(
+        matches!(refused, AcpError::SelectionInterrupted { .. }),
+        "{refused:?}"
+    );
+    let report = client.shutdown().await;
+    assert!(report.is_clean(), "{report:?}");
+    assert!(report.process.exit_status.is_some());
+}
+
+#[tokio::test]
+async fn an_interrupted_selection_during_setup_fails_the_session() {
+    let dir = workspace("interrupted-setup");
+    let client = connect(&["model-exit"], Host::new(PermissionDecision::AllowOnce)).await;
+    let error = client
+        .new_session(SessionConfig::new(&dir).model("fake-deep"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AcpError::SelectionInterrupted { .. }),
+        "{error:?}"
+    );
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
+async fn a_selection_the_agent_ignores_is_detected() {
+    let dir = workspace("ignored");
+    let client = connect(&["model-ignored"], Host::new(PermissionDecision::AllowOnce)).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    match session.select_model("fake-deep").await.unwrap_err() {
+        AcpError::SelectionNotApplied {
+            requested,
+            reported,
+            ..
+        } => {
+            assert_eq!(requested, "fake-deep");
+            assert_eq!(reported.as_deref(), Some("fake-fast"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(session.prompt_text("x").await.is_err());
+    // A selection that succeeds clears the block.
+    session.select_model("fake-fast").await.unwrap();
+    session
+        .prompt_text("x")
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_model_fields_are_selected_through_set_model() {
+    let dir = workspace("legacy");
+    let client = connect(&["legacy-models"], Host::new(PermissionDecision::AllowOnce)).await;
+    let session = client
+        .new_session(SessionConfig::new(&dir).model("fake-deep").mode("code"))
+        .await
+        .unwrap();
+    assert_eq!(session.reported_model().as_deref(), Some("fake-deep"));
+    let (events, _) = session
+        .prompt_text("hi")
+        .await
+        .unwrap()
+        .collect_all()
+        .await
+        .unwrap();
+    assert!(text_of(&events).contains("[fake-deep]"));
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_sign_in_is_reported_with_the_agents_methods() {
+    let dir = workspace("auth");
+    let client = connect(&["auth-required"], Host::new(PermissionDecision::AllowOnce)).await;
+    match client
+        .new_session(SessionConfig::new(&dir))
+        .await
+        .unwrap_err()
+    {
+        AcpError::AuthenticationRequired { methods, .. } => {
+            assert_eq!(methods[0].id, "fake-login");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
+async fn replayed_and_completed_calls_are_never_approved_or_run_again() {
+    let dir = workspace("replay");
+    let host = Host::new(PermissionDecision::AllowOnce);
+    let client = connect(&["replay-bug"], host.clone()).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    session
+        .prompt_text("one")
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(host.prompts(), 1);
+
+    // The agent re-asks for the call that already ran, then asks for its
+    // new call twice at once.
+    let (events, outcome) = session
+        .prompt_text("two")
+        .await
+        .unwrap()
+        .collect_all()
+        .await
+        .unwrap();
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+    assert!(
+        text_of(&events).contains(": reject]"),
+        "{}",
+        text_of(&events)
+    );
+    assert_eq!(
+        host.prompts(),
+        2,
+        "one prompt per new call, none for the rerun"
+    );
+    assert_eq!(
+        notes(&dir),
+        "one\ntwo\n",
+        "the first edit did not run again"
+    );
+    let sources: Vec<DecisionSource> = session.permission_log().iter().map(|r| r.source).collect();
+    assert!(sources.contains(&DecisionSource::Finished), "{sources:?}");
+    assert!(sources.contains(&DecisionSource::Joined), "{sources:?}");
+    let id = session.id().to_string();
+    assert!(client.shutdown().await.is_clean());
+
+    // Across a restart: load replays history, including a completed call.
+    let client = connect(&["replay-bug"], host.clone()).await;
+    let (session, replayed) = client
+        .load_session(&id, SessionConfig::new(&dir))
+        .await
+        .unwrap();
+    assert!(!replayed.is_empty());
+    assert!(replayed.iter().all(|e| e.replayed));
+    assert!(replayed.iter().any(|e| matches!(
+        &e.update,
+        SessionUpdate::ToolCall(f) if f.tool_call_id == "call-replayed"
+    )));
+    let (events, _) = session
+        .prompt_text("three")
+        .await
+        .unwrap()
+        .collect_all()
+        .await
+        .unwrap();
+    assert!(text_of(&events).contains("[re-asked call-replayed: reject]"));
+    assert_eq!(host.prompts(), 3, "only the new call reached the host");
+    assert_eq!(notes(&dir), "one\ntwo\nthree\n");
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
+async fn cancelling_answers_a_pending_approval_and_ends_the_turn() {
+    struct Undecided;
+    #[async_trait]
+    impl PermissionHandler for Undecided {
+        async fn decide(&self, _request: &PermissionRequest) -> PermissionDecision {
+            futures::future::pending().await
+        }
+    }
+    let dir = workspace("cancel");
+    let client = connect(&[], Arc::new(Undecided)).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let mut turn = session.prompt_text("wait").await.unwrap();
+    while let Some(event) = turn.next().await {
+        if matches!(event.update, SessionUpdate::ToolCall(_)) {
+            break;
+        }
+    }
+    // Give the permission request time to reach the host.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    turn.cancel().await.unwrap();
+    let outcome = turn.finish().await.unwrap();
+    assert_eq!(outcome.stop_reason, StopReason::Cancelled);
+    let log = session.permission_log();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].source, DecisionSource::Cancelled);
+    assert!(!dir.join("notes.txt").exists());
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
+async fn a_turn_past_its_timeout_is_cancelled() {
+    let dir = workspace("timeout");
+    let client = AcpClient::builder(fake(&["slow"]))
+        .timeouts(Timeouts {
+            prompt: Some(Duration::from_millis(200)),
+            ..quick()
+        })
+        .connect()
+        .await
+        .unwrap();
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let outcome = session
+        .prompt_text("slow")
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert!(outcome.timed_out);
+    assert_eq!(outcome.stop_reason, StopReason::Cancelled);
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
+async fn one_turn_at_a_time() {
+    let dir = workspace("one-turn");
+    let client = connect(&["slow"], Host::new(PermissionDecision::AllowOnce)).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let turn = session.prompt_text("first").await.unwrap();
+    assert!(matches!(
+        session.prompt_text("second").await.unwrap_err(),
+        AcpError::TurnInProgress
+    ));
+    drop(turn);
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_session_close_without_support_is_reported() {
+    let dir = workspace("no-close");
+    let client = connect(&["no-close"], Host::new(PermissionDecision::AllowOnce)).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    assert_eq!(session.close().await.unwrap(), CloseOutcome::NotSupported);
+    assert_eq!(session.close().await.unwrap(), CloseOutcome::AlreadyClosed);
+    let report = client.shutdown().await;
+    assert!(report.sessions.is_empty());
+    assert!(report.is_clean());
+}
+
+#[tokio::test]
+async fn a_hung_shutdown_is_forced_within_the_policy() {
+    let dir = workspace("hung");
+    let client = AcpClient::builder(fake(&["hung-shutdown"]))
+        .timeouts(Timeouts {
+            drain: Duration::from_millis(200),
+            shutdown: ShutdownPolicy {
+                exit_grace: Duration::from_millis(300),
+                term_grace: Duration::from_millis(300),
+            },
+            ..quick()
+        })
+        .connect()
+        .await
+        .unwrap();
+    client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let started = std::time::Instant::now();
+    let report = client.shutdown().await;
+    assert!(!report.process.exited_within_grace);
+    assert!(!report.process.killed.is_empty(), "{report:?}");
+    assert!(report.is_clean(), "{report:?}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn helpers_outliving_an_acknowledged_close_are_stopped_and_nothing_else_is() {
+    use agent_framework_acp::ProcessIdentity;
+
+    fn identity(pid: u32) -> ProcessIdentity {
+        let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let after = &raw[raw.rfind(')').unwrap() + 1..];
+        ProcessIdentity {
+            pid,
+            start_time: after
+                .split_whitespace()
+                .nth(19)
+                .and_then(|s| s.parse().ok()),
+            name: None,
+        }
+    }
+    async fn helper_pid(file: &Path) -> u32 {
+        for _ in 0..300 {
+            if let Some(pid) = std::fs::read_to_string(file)
+                .ok()
+                .and_then(|t| t.lines().next().and_then(|l| l.trim().parse().ok()))
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no helper pid in {}", file.display());
+    }
+    async fn gone(id: &ProcessIdentity) -> bool {
+        for _ in 0..200 {
+            if !agent_framework_sandbox::is_alive(id) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    let dir = workspace("helpers");
+    let mut unrelated = std::process::Command::new("sleep")
+        .arg("300")
+        .current_dir(&dir)
+        .spawn()
+        .unwrap();
+    let unrelated_id = identity(unrelated.id());
+
+    let start = |tag: &str| {
+        let pidfile = dir.join(format!("{tag}.pids"));
+        let command = fake(&["detached-helper"]).env("AF_FAKE_HELPER_PIDFILE", &pidfile);
+        (command, pidfile)
+    };
+    let (first_command, first_pids) = start("first");
+    let (second_command, second_pids) = start("second");
+    let first = AcpClient::builder(first_command)
+        .timeouts(quick())
+        .connect()
+        .await
+        .unwrap();
+    let second = AcpClient::builder(second_command)
+        .timeouts(quick())
+        .connect()
+        .await
+        .unwrap();
+    first.new_session(SessionConfig::new(&dir)).await.unwrap();
+    second.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let first_helper = identity(helper_pid(&first_pids).await);
+    let second_helper = identity(helper_pid(&second_pids).await);
+    assert!(first.owned_processes().await.contains(&first_helper));
+    assert!(!first.owned_processes().await.contains(&second_helper));
+
+    let report = first.shutdown().await;
+    assert!(matches!(report.sessions[0].1, CloseOutcome::Acknowledged));
+    assert!(
+        report.process.signalled.contains(&first_helper),
+        "the helper outlived the acknowledged close and was stopped: {report:?}"
+    );
+    assert!(report.is_clean(), "{report:?}");
+    assert!(gone(&first_helper).await);
+    assert!(
+        agent_framework_sandbox::is_alive(&second_helper),
+        "another session's helper"
+    );
+    assert!(
+        agent_framework_sandbox::is_alive(&unrelated_id),
+        "an unrelated worker"
+    );
+
+    assert!(second.shutdown().await.is_clean());
+    assert!(gone(&second_helper).await);
+    assert!(agent_framework_sandbox::is_alive(&unrelated_id));
+    unrelated.kill().unwrap();
+    unrelated.wait().unwrap();
+}
+
+#[tokio::test]
+async fn the_agent_adapter_runs_resumes_and_records() {
+    let dir = workspace("agent");
+    let agent = AcpAgent::builder(fake(&[]))
+        .name("fake")
+        .cwd(&dir)
+        .model("fake-deep")
+        .permission_handler(Host::new(PermissionDecision::AllowOnce))
+        .timeouts(quick())
+        .build();
+    let mut session = agent.create_session();
+    let response = agent
+        .run(vec![Message::user("first")], Some(&mut session))
+        .await
+        .unwrap();
+    assert!(
+        response.text().contains("Working on: first"),
+        "{}",
+        response.text()
+    );
+    let id = session.service_session_id().unwrap().to_string();
+    let props = &response.additional_properties;
+    assert_eq!(props["acp.selected_model"], "fake-deep");
+    assert_eq!(props["acp.reported_model"], "fake-deep");
+    assert_eq!(props["acp.stop_reason"], "end_turn");
+    assert_eq!(props["acp.shutdown"]["survivors"], serde_json::json!([]));
+    assert_eq!(props["acp.permissions"][0]["source"], "host");
+    let usage = response.usage_details.clone().unwrap_or_default();
+    assert_eq!(usage.total_token_count, Some(46));
+
+    // The next run resumes the same ACP session.
+    let again = agent
+        .run(vec![Message::user("second")], Some(&mut session))
+        .await
+        .unwrap();
+    assert_eq!(session.service_session_id(), Some(id.as_str()));
+    assert!(again.text().contains("Working on: second"));
+    assert_eq!(notes(&dir), "first\nsecond\n");
+
+    // Streaming yields the text before the final record.
+    let mut stream = agent
+        .run_stream(vec![Message::user("third")], None, None)
+        .await
+        .unwrap();
+    let mut text = String::new();
+    let mut last = None;
+    while let Some(update) = stream.next().await {
+        let update = update.unwrap();
+        text.push_str(&update.text());
+        last = Some(update);
+    }
+    assert!(text.contains("Working on: third"));
+    assert!(last
+        .unwrap()
+        .additional_properties
+        .contains_key("acp.shutdown"));
+}
+
+#[tokio::test]
+async fn the_agent_adapter_surfaces_setup_failures() {
+    let dir = workspace("agent-fail");
+    let agent = AcpAgent::builder(fake(&["auth-required"]))
+        .cwd(&dir)
+        .timeouts(quick())
+        .build();
+    let error = agent.run(vec![Message::user("x")], None).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            agent_framework_core::Error::ServiceInvalidAuth { .. }
+        ),
+        "{error:?}"
+    );
+    let missing = AcpAgent::builder(AgentCommand::new("/nonexistent/acp-agent"))
+        .cwd(&dir)
+        .build();
+    assert!(missing.run(vec![Message::user("x")], None).await.is_err());
+}

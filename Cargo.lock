@@ -13,12 +13,14 @@ name = "agent-framework"
 version = "0.17.1"
 dependencies = [
  "agent-framework-a2a",
+ "agent-framework-acp",
  "agent-framework-anthropic",
  "agent-framework-azure",
  "agent-framework-azure-ai-search",
  "agent-framework-azure-documentdb",
  "agent-framework-bedrock",
  "agent-framework-claude",
+ "agent-framework-code",
  "agent-framework-cohere",
  "agent-framework-copilotstudio",
  "agent-framework-core",
@@ -31,6 +33,7 @@ dependencies = [
  "agent-framework-github-copilot",
  "agent-framework-hosting",
  "agent-framework-hosting-mcp",
+ "agent-framework-learning",
  "agent-framework-mcp",
  "agent-framework-mem0",
  "agent-framework-mistral",
@@ -41,6 +44,8 @@ dependencies = [
  "agent-framework-purview",
  "agent-framework-qdrant",
  "agent-framework-redis",
+ "agent-framework-router",
+ "agent-framework-sandbox",
  "agent-framework-sql-server",
  "agent-framework-tools",
  "async-trait",
@@ -62,6 +67,23 @@ dependencies = [
  "bytes",
  "futures",
  "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "agent-framework-acp"
+version = "0.17.1"
+dependencies = [
+ "agent-framework-core",
+ "agent-framework-sandbox",
+ "async-trait",
+ "futures",
+ "libc",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -175,6 +197,18 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "agent-framework-code"
+version = "0.17.1"
+dependencies = [
+ "agent-framework-core",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
 ]
 
 [[package]]
@@ -445,6 +479,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-framework-learning"
+version = "0.17.1"
+dependencies = [
+ "agent-framework-core",
+ "agent-framework-router",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "uuid",
+]
+
+[[package]]
 name = "agent-framework-mcp"
 version = "0.17.1"
 dependencies = [
@@ -607,6 +653,28 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "agent-framework-router"
+version = "0.17.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "uuid",
+]
+
+[[package]]
+name = "agent-framework-sandbox"
+version = "0.17.1"
+dependencies = [
+ "async-trait",
+ "libc",
  "tokio",
  "tracing",
  "uuid",

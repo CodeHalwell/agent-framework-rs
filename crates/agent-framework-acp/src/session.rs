@@ -1,0 +1,765 @@
+//! [`AcpSession`]: one conversation with the agent, and its prompt turns.
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::task::{Context, Poll};
+
+use futures::{Stream, StreamExt};
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, oneshot, Mutex, OwnedMutexGuard};
+use tokio::time::Sleep;
+
+use crate::client::{AcpClient, ClientInner};
+use crate::error::{AcpError, Result, RpcError, SelectionKind};
+use crate::permissions::PermissionRecord;
+use crate::schema::{
+    ContentBlock, LegacyModelState, McpServer, SessionConfigOption, SessionModeState, SessionSetup,
+    SessionUpdate, StopReason,
+};
+
+/// How to set up a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionConfig {
+    /// The workspace the agent works in. Made absolute before it is sent.
+    pub cwd: PathBuf,
+    /// MCP servers for the agent to connect to.
+    pub mcp_servers: Vec<McpServer>,
+    /// The exact model to select. It must be one the agent offers; nothing
+    /// close is substituted.
+    pub model: Option<String>,
+    /// The mode to select.
+    pub mode: Option<String>,
+}
+
+impl SessionConfig {
+    /// A session in `cwd` with the agent's default model and mode.
+    pub fn new(cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            cwd: cwd.into(),
+            mcp_servers: Vec::new(),
+            model: None,
+            mode: None,
+        }
+    }
+
+    /// Select this exact model.
+    pub fn model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    /// Select this mode.
+    pub fn mode(mut self, mode: impl Into<String>) -> Self {
+        self.mode = Some(mode.into());
+        self
+    }
+
+    /// Add an MCP server.
+    pub fn mcp_server(mut self, server: McpServer) -> Self {
+        self.mcp_servers.push(server);
+        self
+    }
+}
+
+/// One choice on offer (a model or a mode).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Choice {
+    /// The id to select it by.
+    pub id: String,
+    /// A display name.
+    pub name: String,
+    /// A description.
+    pub description: Option<String>,
+}
+
+/// The choices the agent offers for a model or a mode, and the one it
+/// reports in effect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Catalog {
+    /// What the agent reports in effect.
+    pub current: Option<String>,
+    /// What it offers.
+    pub available: Vec<Choice>,
+}
+
+impl Catalog {
+    /// The ids on offer.
+    pub fn ids(&self) -> Vec<String> {
+        self.available.iter().map(|c| c.id.clone()).collect()
+    }
+
+    /// Whether `id` is on offer, exactly.
+    pub fn offers(&self, id: &str) -> bool {
+        self.available.iter().any(|c| c.id == id)
+    }
+}
+
+/// One update from the agent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionEvent {
+    /// The update.
+    pub update: SessionUpdate,
+    /// The update as sent.
+    pub raw: Value,
+    /// Whether this is history the agent replayed while loading the
+    /// session, rather than new work. Replayed tool calls have already run.
+    pub replayed: bool,
+}
+
+/// How closing a session went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "outcome", content = "detail")]
+pub enum CloseOutcome {
+    /// The agent acknowledged `session/close`. Its helpers may still be
+    /// running; the client's shutdown stops them.
+    Acknowledged,
+    /// The agent does not offer `session/close`.
+    NotSupported,
+    /// The agent failed or did not answer.
+    Failed(String),
+    /// The session was already closed.
+    AlreadyClosed,
+}
+
+/// How a prompt turn ended.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TurnOutcome {
+    /// Why the agent stopped.
+    pub stop_reason: StopReason,
+    /// Token usage, as the agent reported it.
+    pub usage: Option<Value>,
+    /// Whether the turn hit [`Timeouts::prompt`](crate::Timeouts::prompt)
+    /// and was cancelled.
+    pub timed_out: bool,
+    /// The model the agent reported in effect when the turn ended.
+    pub reported_model: Option<String>,
+    /// The response as sent.
+    pub raw: Value,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) enum Selection {
+    #[default]
+    Unset,
+    Confirmed(String),
+    Failed(AcpError),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SessionState {
+    config_options: Vec<SessionConfigOption>,
+    legacy_models: Option<LegacyModelState>,
+    legacy_modes: Option<SessionModeState>,
+    model: Selection,
+    mode: Selection,
+}
+
+/// How a choice is set.
+enum Via {
+    Config(String),
+    LegacyModel,
+    LegacyMode,
+}
+
+impl SessionState {
+    fn catalog(&self, kind: SelectionKind) -> Option<(Catalog, Via)> {
+        let option = self.config_options.iter().find(|o| match kind {
+            SelectionKind::Model => o.is_model(),
+            SelectionKind::Mode => o.is_mode(),
+        });
+        if let Some(option) = option.filter(|o| o.kind == "select" || !o.options.is_empty()) {
+            let catalog = Catalog {
+                current: option.current().map(str::to_string),
+                available: option
+                    .values()
+                    .into_iter()
+                    .map(|v| Choice {
+                        id: v.value,
+                        name: v.name,
+                        description: v.description,
+                    })
+                    .collect(),
+            };
+            return Some((catalog, Via::Config(option.id.clone())));
+        }
+        match kind {
+            SelectionKind::Model => self.legacy_models.as_ref().map(|m| {
+                (
+                    Catalog {
+                        current: Some(m.current_model_id.clone()).filter(|s| !s.is_empty()),
+                        available: m
+                            .available_models
+                            .iter()
+                            .map(|info| Choice {
+                                id: info.model_id.clone(),
+                                name: info.name.clone(),
+                                description: info.description.clone(),
+                            })
+                            .collect(),
+                    },
+                    Via::LegacyModel,
+                )
+            }),
+            SelectionKind::Mode => self.legacy_modes.as_ref().map(|m| {
+                (
+                    Catalog {
+                        current: Some(m.current_mode_id.clone()).filter(|s| !s.is_empty()),
+                        available: m
+                            .available_modes
+                            .iter()
+                            .map(|mode| Choice {
+                                id: mode.id.clone(),
+                                name: mode.name.clone(),
+                                description: mode.description.clone(),
+                            })
+                            .collect(),
+                    },
+                    Via::LegacyMode,
+                )
+            }),
+        }
+    }
+
+    fn selection_mut(&mut self, kind: SelectionKind) -> &mut Selection {
+        match kind {
+            SelectionKind::Model => &mut self.model,
+            SelectionKind::Mode => &mut self.mode,
+        }
+    }
+}
+
+/// What a session's handles share with the connection's router.
+pub(crate) struct SessionShared {
+    pub id: String,
+    pub tx: mpsc::UnboundedSender<SessionEvent>,
+    pub events: Arc<Mutex<mpsc::UnboundedReceiver<SessionEvent>>>,
+    pub replaying: AtomicBool,
+    pub closed: AtomicBool,
+    state: StdMutex<SessionState>,
+}
+
+fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl SessionShared {
+    pub fn new(
+        id: String,
+        tx: mpsc::UnboundedSender<SessionEvent>,
+        rx: mpsc::UnboundedReceiver<SessionEvent>,
+        replaying: bool,
+    ) -> Self {
+        Self {
+            id,
+            tx,
+            events: Arc::new(Mutex::new(rx)),
+            replaying: AtomicBool::new(replaying),
+            closed: AtomicBool::new(false),
+            state: StdMutex::new(SessionState::default()),
+        }
+    }
+
+    pub fn apply_setup(&self, setup: &SessionSetup) {
+        let mut state = lock(&self.state);
+        if let Some(options) = &setup.config_options {
+            state.config_options = options.clone();
+        }
+        if let Some(models) = &setup.models {
+            state.legacy_models = Some(models.clone());
+        }
+        if let Some(modes) = &setup.modes {
+            state.legacy_modes = Some(modes.clone());
+        }
+    }
+
+    /// Keep what the agent reports in effect up to date.
+    pub fn observe(&self, update: &SessionUpdate) {
+        let mut state = lock(&self.state);
+        match update {
+            SessionUpdate::ConfigOptionUpdate { config_options } => {
+                state.config_options = config_options.clone();
+            }
+            SessionUpdate::CurrentModeUpdate { current_mode_id } => {
+                if let Some(modes) = &mut state.legacy_modes {
+                    modes.current_mode_id = current_mode_id.clone();
+                }
+            }
+            SessionUpdate::Other { kind, raw } if kind == "current_model_update" => {
+                if let (Some(models), Some(id)) = (
+                    &mut state.legacy_models,
+                    raw.get("currentModelId").and_then(Value::as_str),
+                ) {
+                    models.current_model_id = id.to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn reported(&self, kind: SelectionKind) -> Option<String> {
+        lock(&self.state).catalog(kind).and_then(|(c, _)| c.current)
+    }
+}
+
+/// Close one session: `session/close` where supported, answering its
+/// pending permission requests `cancelled` first.
+pub(crate) async fn close_shared(inner: &ClientInner, shared: &SessionShared) -> CloseOutcome {
+    if shared.closed.swap(true, Ordering::SeqCst) {
+        return CloseOutcome::AlreadyClosed;
+    }
+    inner.broker.cancel_session(&shared.id);
+    let outcome = if inner.init.agent_capabilities.supports_close() && !inner.rpc.is_closed() {
+        match inner
+            .rpc
+            .request(
+                "session/close",
+                json!({"sessionId": shared.id}),
+                Some(inner.timeouts.request),
+            )
+            .await
+        {
+            Ok(_) => CloseOutcome::Acknowledged,
+            Err(error) => CloseOutcome::Failed(error.to_string()),
+        }
+    } else if inner.init.agent_capabilities.supports_close() {
+        CloseOutcome::Failed("the connection had already closed".into())
+    } else {
+        CloseOutcome::NotSupported
+    };
+    inner.routes.unregister(&shared.id);
+    outcome
+}
+
+/// A session with the agent. Cheap to clone.
+#[derive(Clone)]
+pub struct AcpSession {
+    shared: Arc<SessionShared>,
+    client: AcpClient,
+}
+
+impl std::fmt::Debug for AcpSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcpSession")
+            .field("id", &self.shared.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AcpSession {
+    pub(crate) fn new(shared: Arc<SessionShared>, client: AcpClient) -> Self {
+        Self { shared, client }
+    }
+
+    /// The session id, to load or resume it later.
+    pub fn id(&self) -> &str {
+        &self.shared.id
+    }
+
+    /// The client this session runs on.
+    pub fn client(&self) -> &AcpClient {
+        &self.client
+    }
+
+    /// The models the agent offers, if it offers a choice.
+    pub fn models(&self) -> Option<Catalog> {
+        lock(&self.shared.state)
+            .catalog(SelectionKind::Model)
+            .map(|(c, _)| c)
+    }
+
+    /// The modes the agent offers, if any.
+    pub fn modes(&self) -> Option<Catalog> {
+        lock(&self.shared.state)
+            .catalog(SelectionKind::Mode)
+            .map(|(c, _)| c)
+    }
+
+    /// The model the agent reports in effect.
+    pub fn reported_model(&self) -> Option<String> {
+        self.shared.reported(SelectionKind::Model)
+    }
+
+    /// The model this client selected and the agent confirmed.
+    pub fn selected_model(&self) -> Option<String> {
+        match &lock(&self.shared.state).model {
+            Selection::Confirmed(id) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    /// Every permission request answered in this session, in order.
+    pub fn permission_log(&self) -> Vec<PermissionRecord> {
+        self.client.inner.broker.log(&self.shared.id)
+    }
+
+    pub(crate) async fn apply(&self, config: &SessionConfig) -> Result<()> {
+        if let Some(mode) = &config.mode {
+            self.select_mode(mode).await?;
+        }
+        if let Some(model) = &config.model {
+            self.select_model(model).await?;
+        }
+        Ok(())
+    }
+
+    /// Select exactly `model`. Fails with
+    /// [`AcpError::UnsupportedSelection`] if the agent does not offer it
+    /// (or offers no choice), and with [`AcpError::SelectionNotApplied`] if
+    /// it accepts but reports something else. If the request is interrupted
+    /// the session refuses prompts until a selection succeeds.
+    pub async fn select_model(&self, model: &str) -> Result<()> {
+        self.select(SelectionKind::Model, model).await
+    }
+
+    /// Select `mode`, on the same terms as [`AcpSession::select_model`].
+    pub async fn select_mode(&self, mode: &str) -> Result<()> {
+        self.select(SelectionKind::Mode, mode).await
+    }
+
+    async fn select(&self, kind: SelectionKind, requested: &str) -> Result<()> {
+        let inner = &self.client.inner;
+        inner.ensure_open()?;
+        let found = lock(&self.shared.state).catalog(kind);
+        let Some((catalog, via)) = found else {
+            return Err(AcpError::UnsupportedSelection {
+                kind,
+                requested: requested.to_string(),
+                available: Vec::new(),
+            });
+        };
+        if !catalog.offers(requested) {
+            return Err(AcpError::UnsupportedSelection {
+                kind,
+                requested: requested.to_string(),
+                available: catalog.ids(),
+            });
+        }
+        let (method, params) = match &via {
+            Via::Config(config_id) => (
+                "session/set_config_option",
+                json!({"sessionId": self.shared.id, "configId": config_id, "value": requested}),
+            ),
+            Via::LegacyModel => (
+                "session/set_model",
+                json!({"sessionId": self.shared.id, "modelId": requested}),
+            ),
+            Via::LegacyMode => (
+                "session/set_mode",
+                json!({"sessionId": self.shared.id, "modeId": requested}),
+            ),
+        };
+        let result = inner
+            .rpc
+            .request(method, params, Some(inner.timeouts.request))
+            .await;
+        let mut state = lock(&self.shared.state);
+        let response = match result {
+            Ok(response) => response,
+            Err(error @ AcpError::Rpc { .. }) => {
+                // The agent refused: nothing changed on its side.
+                return Err(inner.explain(error));
+            }
+            Err(error) => {
+                let failure = AcpError::SelectionInterrupted {
+                    kind,
+                    requested: requested.to_string(),
+                    reason: error.to_string(),
+                };
+                *state.selection_mut(kind) = Selection::Failed(failure.clone());
+                return Err(failure);
+            }
+        };
+        match via {
+            Via::Config(_) => {
+                if let Some(options) = response
+                    .get("configOptions")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<Vec<SessionConfigOption>>(v).ok())
+                {
+                    state.config_options = options;
+                }
+            }
+            Via::LegacyModel => {
+                if let Some(models) = &mut state.legacy_models {
+                    models.current_model_id = requested.to_string();
+                }
+            }
+            Via::LegacyMode => {
+                if let Some(modes) = &mut state.legacy_modes {
+                    modes.current_mode_id = requested.to_string();
+                }
+            }
+        }
+        let reported = state.catalog(kind).and_then(|(c, _)| c.current);
+        if reported.as_deref() != Some(requested) {
+            let failure = AcpError::SelectionNotApplied {
+                kind,
+                requested: requested.to_string(),
+                reported,
+            };
+            *state.selection_mut(kind) = Selection::Failed(failure.clone());
+            return Err(failure);
+        }
+        *state.selection_mut(kind) = Selection::Confirmed(requested.to_string());
+        Ok(())
+    }
+
+    /// Send a prompt and stream the turn. One turn runs at a time.
+    pub async fn prompt(&self, prompt: Vec<ContentBlock>) -> Result<PromptTurn> {
+        let inner = self.client.inner.clone();
+        inner.ensure_open()?;
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return Err(AcpError::Protocol("the session is closed".into()));
+        }
+        {
+            let state = lock(&self.shared.state);
+            for selection in [&state.mode, &state.model] {
+                if let Selection::Failed(error) = selection {
+                    return Err(error.clone());
+                }
+            }
+        }
+        let events = self
+            .shared
+            .events
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| AcpError::TurnInProgress)?;
+        let pending = inner
+            .rpc
+            .send_request(
+                "session/prompt",
+                json!({"sessionId": self.shared.id, "prompt": prompt}),
+            )
+            .await
+            .map_err(|e| inner.explain(e))?;
+        let deadline = inner
+            .timeouts
+            .prompt
+            .map(|d| Box::pin(tokio::time::sleep(d)));
+        Ok(PromptTurn {
+            shared: self.shared.clone(),
+            inner,
+            events,
+            events_open: true,
+            response: Some(pending.rx),
+            outcome: None,
+            deadline,
+            cancel_deadline: None,
+            timed_out: false,
+            cancel_sent: false,
+            done: false,
+        })
+    }
+
+    /// Send a text prompt.
+    pub async fn prompt_text(&self, text: impl Into<String>) -> Result<PromptTurn> {
+        self.prompt(vec![ContentBlock::text(text)]).await
+    }
+
+    /// Cancel the running turn (`session/cancel`) and answer its pending
+    /// permission requests `cancelled`. The turn ends when the agent
+    /// replies, normally with [`StopReason::Cancelled`].
+    pub async fn cancel(&self) -> Result<()> {
+        cancel(&self.client.inner, &self.shared.id).await
+    }
+
+    /// Close the session (`session/close`, where the agent supports it).
+    pub async fn close(&self) -> Result<CloseOutcome> {
+        Ok(close_shared(&self.client.inner, &self.shared).await)
+    }
+}
+
+async fn cancel(inner: &ClientInner, session_id: &str) -> Result<()> {
+    inner.broker.cancel_session(session_id);
+    inner
+        .rpc
+        .notify("session/cancel", json!({"sessionId": session_id}))
+        .await
+}
+
+/// A prompt turn in progress: a stream of the agent's updates, ending when
+/// the agent answers the prompt. Every update sent before the answer is
+/// yielded before the stream ends.
+///
+/// Dropping a turn before it ends cancels it.
+pub struct PromptTurn {
+    shared: Arc<SessionShared>,
+    inner: Arc<ClientInner>,
+    events: OwnedMutexGuard<mpsc::UnboundedReceiver<SessionEvent>>,
+    events_open: bool,
+    response: Option<oneshot::Receiver<std::result::Result<Value, RpcError>>>,
+    outcome: Option<Result<TurnOutcome>>,
+    deadline: Option<Pin<Box<Sleep>>>,
+    cancel_deadline: Option<Pin<Box<Sleep>>>,
+    timed_out: bool,
+    cancel_sent: bool,
+    done: bool,
+}
+
+impl std::fmt::Debug for PromptTurn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PromptTurn")
+            .field("session", &self.shared.id)
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PromptTurn {
+    /// The session this turn runs in.
+    pub fn session_id(&self) -> &str {
+        &self.shared.id
+    }
+
+    /// How the turn ended, once the stream has ended.
+    pub fn outcome(&self) -> Option<&Result<TurnOutcome>> {
+        self.outcome.as_ref().filter(|_| self.done)
+    }
+
+    /// Cancel the turn (see [`AcpSession::cancel`]).
+    pub async fn cancel(&mut self) -> Result<()> {
+        self.cancel_sent = true;
+        cancel(&self.inner, &self.shared.id).await
+    }
+
+    /// Discard the remaining updates and return how the turn ended.
+    pub async fn finish(mut self) -> Result<TurnOutcome> {
+        while self.next().await.is_some() {}
+        self.take_outcome()
+    }
+
+    /// Collect the remaining updates and how the turn ended.
+    pub async fn collect_all(mut self) -> Result<(Vec<SessionEvent>, TurnOutcome)> {
+        let mut events = Vec::new();
+        while let Some(event) = self.next().await {
+            events.push(event);
+        }
+        let outcome = self.take_outcome()?;
+        Ok((events, outcome))
+    }
+
+    fn take_outcome(&mut self) -> Result<TurnOutcome> {
+        self.outcome.take().unwrap_or_else(|| {
+            Err(AcpError::Protocol(
+                "the turn ended without an outcome".into(),
+            ))
+        })
+    }
+
+    fn send_cancel(&mut self) {
+        if self.cancel_sent {
+            return;
+        }
+        self.cancel_sent = true;
+        self.inner.broker.cancel_session(&self.shared.id);
+        let inner = self.inner.clone();
+        let id = self.shared.id.clone();
+        tokio::spawn(async move {
+            let _ = inner
+                .rpc
+                .notify("session/cancel", json!({"sessionId": id}))
+                .await;
+        });
+    }
+
+    fn settle(
+        &self,
+        received: std::result::Result<
+            std::result::Result<Value, RpcError>,
+            oneshot::error::RecvError,
+        >,
+    ) -> Result<TurnOutcome> {
+        match received {
+            Ok(Ok(raw)) => {
+                let stop_reason = raw
+                    .get("stopReason")
+                    .and_then(Value::as_str)
+                    .map(|s| StopReason::from(s.to_string()))
+                    .ok_or_else(|| {
+                        AcpError::Protocol("session/prompt returned no stopReason".into())
+                    })?;
+                Ok(TurnOutcome {
+                    stop_reason,
+                    usage: raw.get("usage").cloned(),
+                    timed_out: self.timed_out,
+                    reported_model: self.shared.reported(SelectionKind::Model),
+                    raw,
+                })
+            }
+            Ok(Err(error)) => Err(self.inner.explain(AcpError::rpc("session/prompt", error))),
+            Err(_) => Err(AcpError::ConnectionClosed {
+                stderr: self.inner.rpc.stderr_tail(),
+            }),
+        }
+    }
+}
+
+impl Stream for PromptTurn {
+    type Item = SessionEvent;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<SessionEvent>> {
+        let this = self.get_mut();
+        loop {
+            if this.done {
+                return Poll::Ready(None);
+            }
+            if this.events_open {
+                match this.events.poll_recv(cx) {
+                    Poll::Ready(Some(event)) => return Poll::Ready(Some(event)),
+                    Poll::Ready(None) => this.events_open = false,
+                    Poll::Pending => {}
+                }
+            }
+            // Everything sent before the answer has been yielded.
+            if this.outcome.is_some() {
+                this.done = true;
+                return Poll::Ready(None);
+            }
+            if let Some(rx) = this.response.as_mut() {
+                if let Poll::Ready(received) = Pin::new(rx).poll(cx) {
+                    this.response = None;
+                    this.cancel_deadline = None;
+                    this.outcome = Some(this.settle(received));
+                    continue;
+                }
+            }
+            if let Some(deadline) = this.deadline.as_mut() {
+                if deadline.as_mut().poll(cx).is_ready() {
+                    this.deadline = None;
+                    this.timed_out = true;
+                    this.send_cancel();
+                    this.cancel_deadline = Some(Box::pin(tokio::time::sleep(
+                        this.inner.timeouts.cancel_grace,
+                    )));
+                    continue;
+                }
+            }
+            if let Some(deadline) = this.cancel_deadline.as_mut() {
+                if deadline.as_mut().poll(cx).is_ready() {
+                    this.cancel_deadline = None;
+                    this.response = None;
+                    this.outcome = Some(Err(AcpError::Timeout("session/prompt".into())));
+                    continue;
+                }
+            }
+            return Poll::Pending;
+        }
+    }
+}
+
+impl Drop for PromptTurn {
+    fn drop(&mut self) {
+        if self.response.is_some() && !self.cancel_sent && !self.inner.rpc.is_closed() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                self.send_cancel();
+            } else {
+                self.inner.broker.cancel_session(&self.shared.id);
+            }
+        }
+    }
+}

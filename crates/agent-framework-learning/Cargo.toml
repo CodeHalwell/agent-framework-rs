@@ -1,0 +1,35 @@
+[package]
+name = "agent-framework-learning"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+description = "Feedback for agent-framework-rs routing: verification results and ratings kept apart, deduplicated and scoped, with versioned, reversible model guidance"
+
+[features]
+# Turn evaluation results (`agent_framework_core::evaluation`) into
+# verification signals.
+experimental-evals = ["dep:agent-framework-core", "agent-framework-core/experimental-evals"]
+# Turn a harness judge's verdict (`agent_framework_core::harness`) into a
+# verification signal.
+experimental-harness = ["dep:agent-framework-core", "agent-framework-core/experimental-harness"]
+
+[dependencies]
+agent-framework-router = { workspace = true }
+agent-framework-core = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }

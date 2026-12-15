@@ -873,6 +873,7 @@ async fn execute_tool_call(
 
             let mut ctx = FunctionInvocationContext::new(call.name.clone(), args)
                 .with_tool_name(def.name.clone())
+                .with_call_id(call.call_id.clone())
                 .with_detailed_errors(include_detailed_errors)
                 .with_session(session.cloned())
                 .with_tools(live_tools.cloned());
@@ -917,6 +918,46 @@ async fn execute_tool_call(
     }
 }
 
+/// How an approval response came to be settled history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settlement {
+    /// A later function result answered the call.
+    Result,
+    /// A later approval request reused the id before any result answered
+    /// the call (#40): the request it answered was never acted on.
+    Superseded,
+    /// The request was already closed when the response arrived.
+    Closed,
+    /// A provider-hosted call ran under this approval (#43): the service
+    /// acted on it, and local replay must leave it alone.
+    Hosted,
+}
+
+/// What [`settled_approval_responses`] found.
+#[derive(Debug, Default)]
+struct Settlements {
+    /// Settled responses by position, and how each settled.
+    responses: HashMap<(usize, usize), Settlement>,
+    /// Approval requests whose only answer was superseded: no call ran for
+    /// them, so they leave the history whole rather than becoming a call
+    /// with no result.
+    superseded_requests: HashSet<(usize, usize)>,
+    /// Requests and responses of approvals a hosted call ran under. They
+    /// stay in history as they are: the hosted call names its approval, and
+    /// a stateless replay sends the pair back with it.
+    hosted: HashSet<(usize, usize)>,
+}
+
+impl Settlements {
+    fn is_empty(&self) -> bool {
+        self.responses.is_empty() && self.hosted.is_empty()
+    }
+
+    fn contains(&self, position: &(usize, usize)) -> bool {
+        self.responses.contains_key(position)
+    }
+}
+
 /// Positions (`(message, content)` indices) of the approval responses in a
 /// conversation that are already *settled* history rather than pending
 /// decisions, mirroring the correlation in Python's
@@ -924,17 +965,20 @@ async fn execute_tool_call(
 ///
 /// * a response is settled by a later function result for the same `call_id`
 ///   (responses for one `call_id` are consumed first-in, first-out),
-/// * a response is superseded by a later approval request reusing its id, and
+/// * a response is superseded by a later approval request reusing its id,
+/// * a response is settled by a later provider-hosted MCP call that names
+///   its approval through `approval_request_id`, and
 /// * a response to a request that is already *closed* is settled on arrival
 ///   (upstream #9535). A request closes when a response to it is settled by
-///   a result, or when a result answers its call while it is still
-///   unanswered. Only a new request reusing the id can be approved again, so
-///   an answer repeated after the call ran has nothing left to authorize.
+///   a result or a hosted call, or when a result answers its call while it
+///   is still unanswered. Only a new request reusing the id can be approved
+///   again, so an answer repeated after the call ran has nothing left to
+///   authorize.
 ///
 /// A settled response must never execute its call again: it stays in session
 /// history after the run that acted on it, and every later run sees it.
-fn settled_approval_responses(messages: &[Message]) -> HashSet<(usize, usize)> {
-    let mut settled = HashSet::new();
+fn settled_approval_responses(messages: &[Message]) -> Settlements {
+    let mut settled: HashMap<(usize, usize), Settlement> = HashMap::new();
     let mut pending_by_call_id: HashMap<&str, VecDeque<(usize, usize)>> = HashMap::new();
     let mut pending_by_id: HashMap<&str, (usize, usize)> = HashMap::new();
     // Request occurrences are numbered in order of appearance. `latest_request`
@@ -946,22 +990,41 @@ fn settled_approval_responses(messages: &[Message]) -> HashSet<(usize, usize)> {
     let mut unanswered_by_call_id: HashMap<&str, VecDeque<(usize, &str)>> = HashMap::new();
     let mut request_of_response: HashMap<(usize, usize), usize> = HashMap::new();
     let mut closed: HashSet<usize> = HashSet::new();
+    // Where each occurrence's request contents sit (a replayed duplicate
+    // joins the occurrence it repeats), which occurrences a hosted call
+    // closed, and which lost their answer to a reused id.
+    let mut request_positions: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    let mut hosted_requests: HashSet<usize> = HashSet::new();
+    let mut superseded: HashSet<usize> = HashSet::new();
+    let mut hosted: HashSet<(usize, usize)> = HashSet::new();
     for (m, msg) in messages.iter().enumerate() {
         for (c, content) in msg.contents.iter().enumerate() {
             match content {
                 Content::FunctionApprovalRequest(req) => {
                     if let Some(position) = pending_by_id.remove(req.id.as_str()) {
-                        settled.insert(position);
+                        settled.insert(position, Settlement::Superseded);
+                        if let Some(&request) = request_of_response.get(&position) {
+                            superseded.insert(request);
+                        }
                     }
-                    if req.function_call.call_id.is_empty()
-                        || unanswered.contains_key(req.id.as_str())
-                    {
+                    if req.function_call.call_id.is_empty() {
+                        continue;
+                    }
+                    if let Some(&occurrence) = unanswered.get(req.id.as_str()) {
+                        request_positions
+                            .entry(occurrence)
+                            .or_default()
+                            .push((m, c));
                         continue;
                     }
                     let occurrence = next_request;
                     next_request += 1;
                     latest_request.insert(req.id.as_str(), occurrence);
                     unanswered.insert(req.id.as_str(), occurrence);
+                    request_positions
+                        .entry(occurrence)
+                        .or_default()
+                        .push((m, c));
                     unanswered_by_call_id
                         .entry(req.function_call.call_id.as_str())
                         .or_default()
@@ -972,8 +1035,13 @@ fn settled_approval_responses(messages: &[Message]) -> HashSet<(usize, usize)> {
                         continue;
                     }
                     let request = latest_request.get(resp.id.as_str()).copied();
-                    if request.is_some_and(|r| closed.contains(&r)) {
-                        settled.insert((m, c));
+                    if let Some(request) = request.filter(|r| closed.contains(r)) {
+                        if hosted_requests.contains(&request) {
+                            settled.insert((m, c), Settlement::Hosted);
+                            hosted.insert((m, c));
+                        } else {
+                            settled.insert((m, c), Settlement::Closed);
+                        }
                         continue;
                     }
                     if let Some(request) = request {
@@ -990,13 +1058,35 @@ fn settled_approval_responses(messages: &[Message]) -> HashSet<(usize, usize)> {
                         .or_default()
                         .push_back((m, c));
                 }
+                // A hosted MCP call that ran under an approval settles that
+                // approval: the service already acted on it (#43).
+                Content::McpServerToolCall(call) => {
+                    let Some(id) = call
+                        .approval_request_id
+                        .as_deref()
+                        .filter(|id| !id.is_empty())
+                    else {
+                        continue;
+                    };
+                    let request = if let Some(position) = pending_by_id.remove(id) {
+                        settled.insert(position, Settlement::Hosted);
+                        hosted.insert(position);
+                        request_of_response.get(&position).copied()
+                    } else {
+                        unanswered.remove(id)
+                    };
+                    if let Some(request) = request {
+                        closed.insert(request);
+                        hosted_requests.insert(request);
+                    }
+                }
                 Content::FunctionResult(fr) => {
                     if let Some(queue) = pending_by_call_id.get_mut(fr.call_id.as_str()) {
-                        while queue.front().is_some_and(|p| settled.contains(p)) {
+                        while queue.front().is_some_and(|p| settled.contains_key(p)) {
                             queue.pop_front();
                         }
                         if let Some(position) = queue.pop_front() {
-                            settled.insert(position);
+                            settled.insert(position, Settlement::Result);
                             pending_by_id.retain(|_, p| *p != position);
                             if let Some(&request) = request_of_response.get(&position) {
                                 closed.insert(request);
@@ -1023,13 +1113,30 @@ fn settled_approval_responses(messages: &[Message]) -> HashSet<(usize, usize)> {
             }
         }
     }
-    settled
+    for request in &hosted_requests {
+        hosted.extend(request_positions.get(request).into_iter().flatten());
+    }
+    // A request whose answer was superseded but that a result or a hosted
+    // call closed after all did run, and keeps its call.
+    let superseded_requests = superseded
+        .difference(&closed)
+        .filter_map(|request| request_positions.get(request))
+        .flatten()
+        .copied()
+        .collect();
+    Settlements {
+        responses: settled,
+        superseded_requests,
+        hosted,
+    }
 }
 
 /// Collect the function-approval responses in a conversation that are still
 /// pending, i.e. not [settled](settled_approval_responses) by a later result
 /// or superseded by a later request.
 fn collect_approval_responses(messages: &[Message]) -> Vec<FunctionApprovalResponseContent> {
+    // Settled includes approvals a hosted call ran under, so the call they
+    // embed is never run again locally (#43).
     let settled = settled_approval_responses(messages);
     let mut out = Vec::new();
     for (m, msg) in messages.iter().enumerate() {
@@ -1060,14 +1167,17 @@ fn collect_approval_responses(messages: &[Message]) -> Vec<FunctionApprovalRespo
 /// function-invocation fast paths): settlement is only decidable while the
 /// result that settles a response is still in view.
 pub(crate) fn drop_settled_approval_responses(messages: &mut Vec<Message>) {
-    let settled = settled_approval_responses(messages);
-    if settled.is_empty() {
+    let settlements = settled_approval_responses(messages);
+    if settlements.is_empty() {
         return;
     }
     // The latest settled position for each settled response id: requests
-    // before it with that id are answered.
+    // before it with that id are answered. Hosted approvals stay as they are.
     let mut settled_ids: HashMap<String, (usize, usize)> = HashMap::new();
-    for &(m, c) in &settled {
+    for (&(m, c), &how) in &settlements.responses {
+        if how == Settlement::Hosted {
+            continue;
+        }
         if let Content::FunctionApprovalResponse(resp) = &messages[m].contents[c] {
             if !resp.id.is_empty() {
                 let entry = settled_ids.entry(resp.id.clone()).or_insert((m, c));
@@ -1091,7 +1201,15 @@ pub(crate) fn drop_settled_approval_responses(messages: &mut Vec<Message>) {
         let before = msg.contents.len();
         let mut kept = Vec::with_capacity(before);
         for (c, content) in std::mem::take(&mut msg.contents).into_iter().enumerate() {
-            if settled.contains(&(m, c)) {
+            // A hosted approval is the service's record, not a local call.
+            if settlements.hosted.contains(&(m, c)) {
+                kept.push(content);
+                continue;
+            }
+            // A settled response leaves, and so does a request whose only
+            // answer a reused id superseded: no call ran for it, so turning
+            // it into one would leave a call with no result (#40).
+            if settlements.contains(&(m, c)) || settlements.superseded_requests.contains(&(m, c)) {
                 continue;
             }
             match content {
@@ -1183,6 +1301,9 @@ fn replace_approval_contents_with_results(
     // second declaration — so deriving in order fixes a real timing bug, not
     // just the structure.
     let mut outstanding: Vec<Outstanding> = Vec::new();
+    // Approvals a hosted call ran under are the service's record and pass
+    // through untouched: rewritten, they would become a local call (#43).
+    let hosted = settled_approval_responses(messages).hosted;
     // Nearest-preceding outstanding call sharing the id — the same pairing
     // rule the compaction module settled on.
     fn retire(outstanding: &mut Vec<Outstanding>, call_id: &str) {
@@ -1197,11 +1318,14 @@ fn replace_approval_contents_with_results(
         }
     }
 
-    for msg in messages.iter_mut() {
+    for (m, msg) in messages.iter_mut().enumerate() {
         let mut to_remove: Vec<usize> = Vec::new();
         let mut set_role_tool = false;
 
         for (idx, content) in msg.contents.iter_mut().enumerate() {
+            if hosted.contains(&(m, idx)) {
+                continue;
+            }
             match content {
                 Content::FunctionCall(fc) => {
                     if fc.call_id.is_empty() {
@@ -2960,6 +3084,123 @@ mod settled_approval_tests {
         }
         drop_settled_approval_responses(&mut messages);
         assert_eq!(kinds(&messages), vec!["call", "result", "call", "result"]);
+    }
+
+    #[test]
+    fn a_superseded_request_leaves_no_unanswered_call() {
+        // #40: the id is reused before any result answers the first
+        // request. Nothing ran for it, so it must not become a call that no
+        // result answers; the new request stays pending.
+        let req = request("a1", "c1");
+        let mut messages = vec![
+            msg(
+                Role::assistant(),
+                Content::FunctionApprovalRequest(req.clone()),
+            ),
+            msg(
+                Role::user(),
+                Content::FunctionApprovalResponse(req.create_response(true)),
+            ),
+            msg(
+                Role::assistant(),
+                Content::FunctionApprovalRequest(req.clone()),
+            ),
+        ];
+        assert!(collect_approval_responses(&messages).is_empty());
+        drop_settled_approval_responses(&mut messages);
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(
+            messages[0].contents.as_slice(),
+            [Content::FunctionApprovalRequest(r)] if r.id == "a1"
+        ));
+    }
+
+    #[test]
+    fn a_superseded_request_then_answered_and_run_keeps_one_call() {
+        let req = request("a1", "c1");
+        let mut messages = vec![
+            msg(
+                Role::assistant(),
+                Content::FunctionApprovalRequest(req.clone()),
+            ),
+            msg(
+                Role::user(),
+                Content::FunctionApprovalResponse(req.create_response(false)),
+            ),
+            msg(
+                Role::assistant(),
+                Content::FunctionApprovalRequest(req.clone()),
+            ),
+            msg(
+                Role::user(),
+                Content::FunctionApprovalResponse(req.create_response(true)),
+            ),
+            msg(Role::tool(), result("c1")),
+        ];
+        assert!(collect_approval_responses(&messages).is_empty());
+        drop_settled_approval_responses(&mut messages);
+        assert_eq!(kinds(&messages), vec!["call", "result"]);
+    }
+
+    fn hosted_history() -> Vec<Message> {
+        // The shape OpenAI's Responses client records for a hosted MCP
+        // approval: the request's call id is the approval id.
+        let req = FunctionApprovalRequestContent {
+            id: "appr_9".into(),
+            function_call: FunctionCallContent::new("appr_9", "search", None),
+        };
+        vec![
+            msg(
+                Role::assistant(),
+                Content::FunctionApprovalRequest(req.clone()),
+            ),
+            msg(
+                Role::user(),
+                Content::FunctionApprovalResponse(req.create_response(true)),
+            ),
+            Message::with_contents(
+                Role::assistant(),
+                vec![
+                    Content::McpServerToolCall(crate::types::McpServerToolCallContent {
+                        call_id: "mcp_1".into(),
+                        tool_name: "search".into(),
+                        server_name: Some("docs".into()),
+                        arguments: None,
+                        approval_request_id: Some("appr_9".into()),
+                    }),
+                    Content::McpServerToolResult(crate::types::McpServerToolResultContent {
+                        call_id: "mcp_1".into(),
+                        output: Some(Value::from("found it")),
+                        error: None,
+                    }),
+                ],
+            ),
+            Message::user("and now?"),
+        ]
+    }
+
+    #[test]
+    fn a_hosted_call_settles_its_approval_and_leaves_the_pair_alone() {
+        // #43: the completed hosted call names its approval, so the response
+        // is settled history the loop must not replay locally, and the pair
+        // stays as it is for the service to link the call to.
+        let mut messages = hosted_history();
+        let before = messages.clone();
+        assert!(collect_approval_responses(&messages).is_empty());
+        drop_settled_approval_responses(&mut messages);
+        assert_eq!(messages, before);
+
+        // A local approval being resolved in the same history does not turn
+        // the hosted pair into a local call either.
+        replace_approval_contents_with_results(&mut messages, &HashMap::new());
+        assert_eq!(messages, before);
+    }
+
+    #[test]
+    fn a_hosted_approval_without_its_completed_call_is_still_pending() {
+        let mut messages = hosted_history();
+        messages.truncate(2);
+        assert_eq!(collect_approval_responses(&messages).len(), 1);
     }
 
     #[test]

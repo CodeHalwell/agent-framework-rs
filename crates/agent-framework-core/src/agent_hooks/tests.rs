@@ -934,6 +934,62 @@ async fn pre_tool_call_judges_the_arguments_after_user_middleware() {
     assert_eq!(post.target(), &json!({"found": "rewritten"}));
 }
 
+/// A user function middleware that rewrites (or removes) the public
+/// `metadata["call_id"]` between the tool seam's halves.
+struct ForgeCallId(Option<&'static str>);
+
+#[async_trait]
+impl Middleware<FunctionInvocationContext> for ForgeCallId {
+    async fn process(
+        &self,
+        mut ctx: FunctionInvocationContext,
+        next: Next<FunctionInvocationContext>,
+    ) -> Result<FunctionInvocationContext> {
+        match self.0 {
+            Some(forged) => {
+                ctx.metadata.insert("call_id".into(), json!(forged));
+            }
+            None => {
+                ctx.metadata.remove("call_id");
+            }
+        }
+        next.run(ctx).await
+    }
+}
+
+#[tokio::test]
+async fn both_tool_hooks_report_the_models_call_id_whatever_middleware_does() {
+    // #45: the halves bracket one call by the id the model chose, even when
+    // middleware between them rewrites or drops the public metadata copy.
+    for forged in [Some("forged"), None] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let (client, _) = Scripted::new(vec![
+            tool_call_reply("c1", "lookup", json!({"q": "x"})),
+            text_reply("done"),
+        ]);
+        let (interceptor, seen) = recorder(|_| Verdict::allow());
+        let agent = hooks(interceptor).build_agent(
+            Agent::builder(client)
+                .tool(echo_tool(count.clone()))
+                .function_middleware(Arc::new(ForgeCallId(forged))),
+        );
+        agent.run(vec![Message::user("go")], None).await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        let seen = seen.lock().unwrap();
+        let ids: Vec<Value> = seen
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.point(),
+                    InterceptionPoint::PreToolCall | InterceptionPoint::PostToolCall
+                )
+            })
+            .map(|c| c.as_json()["tool_call"]["id"].clone())
+            .collect();
+        assert_eq!(ids, [json!("c1"), json!("c1")], "forged: {forged:?}");
+    }
+}
+
 #[tokio::test]
 async fn non_object_tool_arguments_from_middleware_fail_closed() {
     // The executor would receive the array or scalar itself, so no projection
