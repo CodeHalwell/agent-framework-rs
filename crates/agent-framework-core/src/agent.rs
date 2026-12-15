@@ -1736,8 +1736,18 @@ impl AgentBuilder {
         }
         // Wrap the raw client in `FunctionInvokingChatClient` now that all
         // builder-collected function middleware is known.
-        let mut invoking = FunctionInvokingChatClient::new(self.client)
-            .with_function_middleware(self.function_middleware);
+        // A named agent's name goes on each model response as it arrives,
+        // below the loop, so the assistant messages the loop resends match
+        // the ones history replays next turn (see `PromptCachePreserving`).
+        let raw: Arc<dyn ChatClient> = match &self.name {
+            Some(name) => Arc::new(PromptCachePreserving {
+                inner: self.client,
+                name: name.clone(),
+            }),
+            None => self.client,
+        };
+        let mut invoking =
+            FunctionInvokingChatClient::new(raw).with_function_middleware(self.function_middleware);
         // Without an explicit config the agent span follows the same rule
         // the tool spans already do — `FunctionInvokingChatClient::new`
         // reads `ENABLE_SENSITIVE_DATA` — so one environment flag governs
@@ -1763,6 +1773,89 @@ impl AgentBuilder {
             observability,
             per_service_call_history: self.per_service_call_history,
         }
+    }
+}
+
+/// Sets a named agent's `author_name` on each model response as it arrives,
+/// beneath the function-invocation loop (.NET's
+/// `PromptCachePreservingChatClient`, #10674).
+///
+/// The agent stamps its name on the run's messages when the run ends. By
+/// then the loop has already resent the assistant tool-call messages of
+/// earlier iterations without it, while history replays them with the name
+/// on the next turn. Providers that serialize the name (Chat Completions'
+/// `name` field) then see a request that diverges right after the previous
+/// user message, and automatic prefix caching cannot reuse the cache.
+/// Per-call history persistence also stores the reply before the run ends.
+/// An existing `author_name` is never overwritten; the end-of-run stamp
+/// stays as the fallback for messages this layer never sees.
+struct PromptCachePreserving {
+    inner: Arc<dyn ChatClient>,
+    name: String,
+}
+
+#[async_trait]
+impl ChatClient for PromptCachePreserving {
+    async fn get_response(
+        &self,
+        messages: Vec<Message>,
+        options: ChatOptions,
+    ) -> Result<ChatResponse> {
+        let mut response = self.inner.get_response(messages, options).await?;
+        for m in &mut response.messages {
+            if m.author_name.is_none() {
+                m.author_name = Some(self.name.clone());
+            }
+        }
+        Ok(response)
+    }
+
+    async fn get_streaming_response(
+        &self,
+        messages: Vec<Message>,
+        options: ChatOptions,
+    ) -> Result<crate::client::ChatStream> {
+        let stream = self.inner.get_streaming_response(messages, options).await?;
+        let name = self.name.clone();
+        // A stream may name its author on a message's opening chunk only.
+        // The chunks after it continue under that author, so they inherit
+        // it rather than taking the agent's name, which would read as a
+        // change of author and split (or re-attribute) the message. A change
+        // of a known message id or role starts a new message and forgets
+        // the author.
+        let mut author: Option<String> = None;
+        let mut message: (Option<String>, Option<crate::types::Role>) = (None, None);
+        Ok(Box::pin(stream.map(move |update| {
+            update.map(|mut u| {
+                let starts_new =
+                    (message.0.is_some() && u.message_id.is_some() && u.message_id != message.0)
+                        || (message.1.is_some() && u.role.is_some() && u.role != message.1);
+                if starts_new {
+                    author = None;
+                }
+                if u.message_id.is_some() {
+                    message.0 = u.message_id.clone();
+                }
+                if u.role.is_some() {
+                    message.1 = u.role.clone();
+                }
+                match &u.author_name {
+                    Some(explicit) => author = Some(explicit.clone()),
+                    None => {
+                        u.author_name = Some(author.clone().unwrap_or_else(|| name.clone()));
+                    }
+                }
+                u
+            })
+        })))
+    }
+
+    fn model(&self) -> Option<&str> {
+        self.inner.model()
+    }
+
+    fn service_url(&self) -> Option<&str> {
+        self.inner.service_url()
     }
 }
 

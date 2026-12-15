@@ -1,7 +1,7 @@
 # Official Azure SDK for Rust crates, and what this port could use
 
 A review of what Microsoft actually ships for Rust, measured against what
-this port hand-rolls against Azure services. Re-checked **2026-12-07**
+this port hand-rolls against Azure services. Re-checked **2026-12-14**
 (first written 2026-11-02), with versions read from the crates.io API rather
 than from announcement posts, which lag.
 
@@ -61,7 +61,7 @@ Everything below is published from `github.com/Azure/azure-sdk-for-rust`.
 |---|---|---|---|
 | `azure_core` | **1.1.0** | `1.2.0-beta.2` | stable |
 | `azure_identity` | **1.0.0** | `1.1.0-beta.2` | stable |
-| `azure_data_cosmos` | **1.1.0** | — | stable |
+| `azure_data_cosmos` | **1.1.1** | — | stable (1.1.1, a patch, since the 2026-12-07 check) |
 | `azure_storage_blob` | **1.1.0** | `1.2.0-beta.1` | stable |
 | `azure_storage_queue` | **1.1.0** | — | stable |
 | `azure_core_opentelemetry` | **1.0.0** | `1.1.0-beta.2` | stable |
@@ -107,7 +107,7 @@ Foundry.
 |---|---|---|---|
 | `agent-framework-azure` | Azure OpenAI (Responses/Chat) | none for the data plane; `azure_core` + `azure_identity` for auth | Already uses both, behind the optional `entra-sdk` feature. Pins are current (`azure_core` 1.1, `azure_identity` 1.0). |
 | `agent-framework-foundry` | Azure AI Foundry | none (official); third-party only | Hand-rolled, correctly. |
-| `agent-framework-cosmos` | Cosmos DB NoSQL | **`azure_data_cosmos` 1.1.0** | The one real adoption candidate — see below. |
+| `agent-framework-cosmos` | Cosmos DB NoSQL | **`azure_data_cosmos` 1.1.1** | The one real adoption candidate — see below. |
 | `agent-framework-azure-ai-search` | Azure AI Search | placeholder only | Hand-rolled, correctly. |
 | `agent-framework-purview` | Purview | placeholder only | Hand-rolled, correctly. |
 | `agent-framework-copilotstudio` | Copilot Studio | none | Hand-rolled, correctly. |
