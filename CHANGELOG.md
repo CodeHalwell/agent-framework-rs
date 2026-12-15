@@ -7,6 +7,8 @@ may break APIs).
 
 ## [Unreleased]
 
+## [0.17.1] — 2026-12-15
+
 Upstream drift from `619153ce` to `b9385bb7` (2026-12-12), recorded in
 [`docs/drift/2026-12-14-b9385bb7.md`](docs/drift/2026-12-14-b9385bb7.md).
 
