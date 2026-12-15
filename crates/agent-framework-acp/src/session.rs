@@ -312,6 +312,9 @@ pub(crate) async fn close_shared(inner: &ClientInner, shared: &SessionShared) ->
     if shared.closed.swap(true, Ordering::SeqCst) {
         return CloseOutcome::AlreadyClosed;
     }
+    // Unregistered however this ends, the caller letting go included, so
+    // the id can be loaded or resumed again.
+    let _unregister = Unregister { inner, shared };
     inner.broker.cancel_session(&shared.id);
     let outcome = if inner.init.agent_capabilities.supports_close() && !inner.rpc.is_closed() {
         match inner
@@ -331,8 +334,19 @@ pub(crate) async fn close_shared(inner: &ClientInner, shared: &SessionShared) ->
     } else {
         CloseOutcome::NotSupported
     };
-    inner.routes.unregister(shared);
     outcome
+}
+
+/// Takes a closing session's registration away when dropped.
+struct Unregister<'a> {
+    inner: &'a ClientInner,
+    shared: &'a SessionShared,
+}
+
+impl Drop for Unregister<'_> {
+    fn drop(&mut self) {
+        self.inner.routes.unregister(self.shared);
+    }
 }
 
 /// A session with the agent. Cheap to clone.

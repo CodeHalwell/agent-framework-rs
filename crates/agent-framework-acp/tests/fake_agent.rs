@@ -633,6 +633,52 @@ async fn a_session_whose_opening_is_abandoned_can_be_opened_again() {
 }
 
 #[tokio::test]
+async fn an_abandoned_close_still_frees_the_session_id() {
+    let dir = workspace("abandoned-close");
+    let client = connect(&[], Host::new(PermissionDecision::AllowOnce)).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let id = session.id().to_string();
+    // Let go of while the agent has yet to acknowledge it.
+    assert!(futures::FutureExt::now_or_never(session.close()).is_none());
+    assert_eq!(session.close().await.unwrap(), CloseOutcome::AlreadyClosed);
+    let (loaded, _) = client
+        .load_session(&id, SessionConfig::new(&dir))
+        .await
+        .unwrap();
+    let outcome = loaded
+        .prompt_text("after close")
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(outcome.stop_reason, StopReason::EndTurn);
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
+async fn a_shutdown_the_caller_stops_waiting_for_still_finishes() {
+    let dir = workspace("abandoned-shutdown");
+    let client = connect(&[], Host::new(PermissionDecision::AllowOnce)).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let agent = client.owned_processes().await;
+    assert!(!agent.is_empty());
+    assert!(futures::FutureExt::now_or_never(client.shutdown()).is_none());
+    // Later calls, concurrent ones included, wait for that same shutdown.
+    let (first, second) = tokio::join!(client.shutdown(), client.shutdown());
+    assert_eq!(first, second);
+    assert_eq!(
+        first.sessions,
+        vec![(session.id().to_string(), CloseOutcome::Acknowledged)]
+    );
+    assert!(first.is_clean(), "{first:?}");
+    assert!(client.owned_processes().await.is_empty());
+    for process in &agent {
+        assert!(!agent_framework_sandbox::is_alive(process), "{process:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_turn_answered_in_time_is_not_timed_out_by_a_slow_reader() {
     let dir = workspace("slow-reader");
     let client = AcpClient::builder(fake(&[]))

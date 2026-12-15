@@ -11,7 +11,7 @@ use agent_framework_sandbox::{
     ExecutionBoundary, LaunchSpec, LocalProcessBoundary, OwnedProcess, ProcessIdentity,
     ShutdownPolicy, ShutdownReport,
 };
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, FutureExt, Shared};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex};
@@ -294,6 +294,7 @@ impl AcpClientBuilder {
                 broker,
                 timeouts: self.timeouts,
                 shut_down: AtomicBool::new(false),
+                stopping: StdMutex::new(None),
             }),
         })
     }
@@ -326,6 +327,9 @@ pub(crate) struct ClientInner {
     pub broker: Arc<PermissionBroker>,
     pub timeouts: Timeouts,
     pub shut_down: AtomicBool,
+    /// The shutdown, once started: it runs as a task of its own, so a
+    /// caller that stops waiting does not stop it.
+    stopping: StdMutex<Option<Shared<BoxFuture<'static, ClientShutdownReport>>>>,
 }
 
 impl ClientInner {
@@ -529,39 +533,54 @@ impl AcpClient {
     /// the agent's input, let its last events drain, then stop its process
     /// tree (the root gets [`ShutdownPolicy::exit_grace`] to exit by itself
     /// and run its hooks; anything left, including helpers that outlived an
-    /// acknowledged close, is signalled and then killed). Idempotent.
+    /// acknowledged close, is signalled and then killed).
+    ///
+    /// The shutdown runs to the end even if the caller stops waiting for
+    /// it. Later and concurrent calls wait for the same shutdown and return
+    /// its report.
     pub async fn shutdown(&self) -> ClientShutdownReport {
-        let inner = &self.inner;
-        if inner.shut_down.swap(true, Ordering::SeqCst) {
-            return ClientShutdownReport::default();
-        }
-        let mut report = ClientShutdownReport::default();
-        let sessions = inner.routes.open_sessions();
-        let outcomes = futures::future::join_all(
-            sessions
-                .iter()
-                .map(|shared| crate::session::close_shared(inner, shared)),
-        )
-        .await;
-        for (shared, outcome) in sessions.iter().zip(outcomes) {
-            report.sessions.push((shared.id.clone(), outcome));
-        }
-        inner.broker.cancel_all();
-        inner.rpc.close_input().await;
-        report.drained = inner.rpc.wait_closed(inner.timeouts.drain).await;
-        if let Some(mut process) = inner.process.lock().await.take() {
-            // Remember the tree while its ancestry is still visible.
-            let _ = process.owned();
-            report.process = process.shutdown(&inner.timeouts.shutdown).await;
-        }
-        tracing::debug!(
-            target: "agent_framework::acp",
-            clean = report.is_clean(),
-            signalled = report.process.signalled.len(),
-            "agent shut down"
-        );
-        report
+        let stopping = lock(&self.inner.stopping)
+            .get_or_insert_with(|| {
+                self.inner.shut_down.store(true, Ordering::SeqCst);
+                let task = tokio::spawn(stop(self.inner.clone()));
+                async move { task.await.unwrap_or_default() }
+                    .boxed()
+                    .shared()
+            })
+            .clone();
+        stopping.await
     }
+}
+
+/// The body of [`AcpClient::shutdown`].
+async fn stop(inner: Arc<ClientInner>) -> ClientShutdownReport {
+    let inner = &*inner;
+    let mut report = ClientShutdownReport::default();
+    let sessions = inner.routes.open_sessions();
+    let outcomes = futures::future::join_all(
+        sessions
+            .iter()
+            .map(|shared| crate::session::close_shared(inner, shared)),
+    )
+    .await;
+    for (shared, outcome) in sessions.iter().zip(outcomes) {
+        report.sessions.push((shared.id.clone(), outcome));
+    }
+    inner.broker.cancel_all();
+    inner.rpc.close_input().await;
+    report.drained = inner.rpc.wait_closed(inner.timeouts.drain).await;
+    if let Some(mut process) = inner.process.lock().await.take() {
+        // Remember the tree while its ancestry is still visible.
+        let _ = process.owned();
+        report.process = process.shutdown(&inner.timeouts.shutdown).await;
+    }
+    tracing::debug!(
+        target: "agent_framework::acp",
+        clean = report.is_clean(),
+        signalled = report.process.signalled.len(),
+        "agent shut down"
+    );
+    report
 }
 
 /// A session registered while it is being opened. Unless
