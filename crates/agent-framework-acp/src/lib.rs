@@ -41,8 +41,8 @@
 //! # The session contract
 //!
 //! - **Negotiation.** [`AcpClient::builder`]`.connect()` starts the agent
-//!   through an [`ExecutionBoundary`](agent_framework_sandbox::ExecutionBoundary)
-//!   and sends `initialize` (protocol version 1). File access is offered
+//!   through an [`ExecutionBoundary`] and sends `initialize` (protocol
+//!   version 1). File access is offered
 //!   only when the host supplies a [`FileSystemAccess`]; terminals never.
 //! - **Sign-in.** The installed provider's sign-in is used. A session the
 //!   agent refuses for want of it fails with

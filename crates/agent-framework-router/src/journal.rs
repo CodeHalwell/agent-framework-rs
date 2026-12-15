@@ -1,22 +1,4 @@
-//! A run journal, so recovery never repeats work that already happened.
-//!
-//! A coding run that edits a workspace is not safe to replay blindly: if the
-//! process dies after an edit landed but before the run was marked done, a
-//! naive retry applies the edit twice. The journal records each attempt and
-//! each edit it applies, keyed by run, and is written through to disk after
-//! every change. On restart, [`RunJournal::recover`] says what is known:
-//!
-//! * [`Recovery::Settled`]: an attempt succeeded. Use its result; do not
-//!   route or run again.
-//! * [`Recovery::Interrupted`]: an attempt started and never finished. Its
-//!   recorded edits may be in the workspace. [`abandon`](RunJournal::abandon)
-//!   it before starting another, which then reroutes away from the same
-//!   candidate if the host wishes.
-//! * [`Recovery::Failed`] / [`Recovery::Fresh`]: nothing settled; route as
-//!   usual.
-//!
-//! Before applying an edit, claim it with [`RunJournal::claim_edit`]: an
-//! edit the run already applied, under any attempt, is refused.
+//! The run journal; see [`RunJournal`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -152,7 +134,26 @@ struct Document {
     runs: BTreeMap<String, Vec<Attempt>>,
 }
 
-/// Attempts and applied edits per run; see the [module docs](self).
+/// Attempts and applied edits per run, so recovery never repeats work that
+/// already happened.
+///
+/// A coding run that edits a workspace is not safe to replay blindly: if the
+/// process dies after an edit landed but before the run was marked done, a
+/// naive retry applies the edit twice. The journal records each attempt and
+/// each edit it applies, keyed by run, and is written through to disk after
+/// every change. On restart, [`RunJournal::recover`] says what is known:
+///
+/// * [`Recovery::Settled`]: an attempt succeeded. Use its result; do not
+///   route or run again.
+/// * [`Recovery::Interrupted`]: an attempt started and never finished. Its
+///   recorded edits may be in the workspace. [`abandon`](RunJournal::abandon)
+///   it before starting another, which then reroutes away from the same
+///   candidate if the host wishes.
+/// * [`Recovery::Failed`] / [`Recovery::Fresh`]: nothing settled; route as
+///   usual.
+///
+/// Before applying an edit, claim it with [`RunJournal::claim_edit`]: an
+/// edit the run already applied, under any attempt, is refused.
 #[derive(Debug)]
 pub struct RunJournal {
     path: Option<PathBuf>,
