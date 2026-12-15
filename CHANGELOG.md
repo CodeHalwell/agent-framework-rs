@@ -7,6 +7,8 @@ may break APIs).
 
 ## [Unreleased]
 
+## [0.18.0] — 2026-12-15
+
 Subscription coding agents over the Agent Client Protocol, with process
 ownership, routing and feedback underneath them (#73). Five new crates,
 each behind its own umbrella feature. Live providers were not exercised in
