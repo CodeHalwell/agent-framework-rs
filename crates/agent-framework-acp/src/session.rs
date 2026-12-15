@@ -240,6 +240,8 @@ pub(crate) struct SessionShared {
     pub events: Arc<Mutex<mpsc::UnboundedReceiver<SessionEvent>>>,
     pub replaying: AtomicBool,
     pub closed: AtomicBool,
+    /// Held for a selection, so they run one at a time.
+    selecting: Mutex<()>,
     state: StdMutex<SessionState>,
 }
 
@@ -260,6 +262,7 @@ impl SessionShared {
             events: Arc::new(Mutex::new(rx)),
             replaying: AtomicBool::new(replaying),
             closed: AtomicBool::new(false),
+            selecting: Mutex::new(()),
             state: StdMutex::new(SessionState::default()),
         }
     }
@@ -425,7 +428,8 @@ impl AcpSession {
     /// [`AcpError::UnsupportedSelection`] if the agent does not offer it
     /// (or offers no choice), and with [`AcpError::SelectionNotApplied`] if
     /// it accepts but reports something else. If the request is interrupted
-    /// the session refuses prompts until a selection succeeds.
+    /// the session refuses prompts until a selection succeeds. Selections
+    /// on a session, from any of its handles, run one at a time.
     pub async fn select_model(&self, model: &str) -> Result<()> {
         self.select(SelectionKind::Model, model).await
     }
@@ -438,6 +442,9 @@ impl AcpSession {
     async fn select(&self, kind: SelectionKind, requested: &str) -> Result<()> {
         let inner = &self.client.inner;
         inner.ensure_open()?;
+        // One at a time: what one selection's answer confirms is then what
+        // the agent has, with no other request outstanding to change it.
+        let _one_at_a_time = self.shared.selecting.lock().await;
         let found = lock(&self.shared.state).catalog(kind);
         let Some((catalog, via)) = found else {
             return Err(AcpError::UnsupportedSelection {

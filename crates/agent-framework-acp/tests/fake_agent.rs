@@ -734,6 +734,36 @@ async fn a_turn_dropped_after_its_answer_leaves_nothing_for_the_next() {
 }
 
 #[tokio::test]
+async fn selections_on_one_session_run_one_at_a_time() {
+    let dir = workspace("serial-selection");
+    let client = connect(&[], Host::new(PermissionDecision::AllowOnce)).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let other = session.clone();
+    let mut first = Box::pin(session.select_model("fake-deep"));
+    assert!(futures::poll!(&mut first).is_pending());
+    // Started from another handle while the first is outstanding, then let
+    // go of: it waited its turn, so it never reached the agent.
+    let mut second = Box::pin(other.select_model("fake-fast"));
+    assert!(futures::poll!(&mut second).is_pending());
+    first.await.unwrap();
+    drop(second);
+    assert_eq!(session.selected_model().as_deref(), Some("fake-deep"));
+    let (events, _) = session
+        .prompt_text("which model")
+        .await
+        .unwrap()
+        .collect_all()
+        .await
+        .unwrap();
+    assert!(
+        text_of(&events).contains("[fake-deep]"),
+        "{}",
+        text_of(&events)
+    );
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
 async fn one_turn_at_a_time() {
     let dir = workspace("one-turn");
     let client = connect(&["slow"], Host::new(PermissionDecision::AllowOnce)).await;

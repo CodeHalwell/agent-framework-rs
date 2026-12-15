@@ -191,6 +191,9 @@ type Decision = Shared<BoxFuture<'static, (PermissionDecision, bool)>>;
 struct Ledger {
     /// Each call's last reported status.
     status: HashMap<String, ToolCallStatus>,
+    /// What the agent has reported of each unfinished call, its output
+    /// left out: a permission request may carry only what changed.
+    known: HashMap<String, ToolCallFields>,
     /// Calls decided, and how.
     decided: HashMap<String, PermissionDecision>,
     /// Decisions still with the host.
@@ -243,18 +246,33 @@ impl PermissionBroker {
         let Some(fields) = update.tool_call() else {
             return;
         };
-        let Some(status) = fields.status else {
-            return;
-        };
         let session = self.session(session_id);
         let mut ledger = lock(&session.ledger);
-        let entry = ledger
-            .status
-            .entry(fields.tool_call_id.clone())
-            .or_insert(status);
-        // A finished call stays finished, whatever arrives later.
-        if !entry.is_terminal() {
-            *entry = status;
+        let finished = match fields.status {
+            Some(status) => {
+                let entry = ledger
+                    .status
+                    .entry(fields.tool_call_id.clone())
+                    .or_insert(status);
+                // A finished call stays finished, whatever arrives later.
+                if !entry.is_terminal() {
+                    *entry = status;
+                }
+                entry.is_terminal()
+            }
+            None => ledger
+                .status
+                .get(&fields.tool_call_id)
+                .is_some_and(|s| s.is_terminal()),
+        };
+        if finished {
+            // No permission is asked for a finished call.
+            ledger.known.remove(&fields.tool_call_id);
+        } else {
+            fold(
+                ledger.known.entry(fields.tool_call_id.clone()).or_default(),
+                fields,
+            );
         }
     }
 
@@ -282,12 +300,30 @@ impl PermissionBroker {
     /// Handle a `session/request_permission` request. The bookkeeping that
     /// depends on order happens now; the returned future waits for the host.
     pub fn request(&self, params: Value) -> BoxFuture<'static, Result<Value, RpcError>> {
-        let parsed = match parse_request(params) {
+        let (session_id, update, options) = match parse_request(params) {
             Ok(parsed) => parsed,
             Err(error) => return Box::pin(async move { Err(error) }),
         };
-        let session = self.session(&parsed.session_id);
+        let session = self.session(&session_id);
         let mut ledger = lock(&session.ledger);
+        // The request may carry only the call's id and what changed: the
+        // host sees it over what the agent reported of the call before.
+        let mut fields = ledger
+            .known
+            .get(&update.tool_call_id)
+            .cloned()
+            .unwrap_or_default();
+        fold(&mut fields, &update);
+        let parsed = PermissionRequest {
+            session_id,
+            tool_name: fields.tool_name(),
+            tool_call_id: update.tool_call_id,
+            title: fields.title,
+            kind: fields.kind,
+            arguments: fields.raw_input,
+            locations: fields.locations.unwrap_or_default(),
+            options,
+        };
         let call = parsed.tool_call_id.clone();
         let record = |decision: Option<PermissionDecision>,
                       option: Option<&PermissionOption>,
@@ -384,7 +420,26 @@ impl PermissionBroker {
     }
 }
 
-fn parse_request(params: Value) -> Result<PermissionRequest, RpcError> {
+/// Fold the fields `update` carries into `known`, all but the call's
+/// output, which no permission decision needs.
+fn fold(known: &mut ToolCallFields, update: &ToolCallFields) {
+    fn take<T: Clone>(known: &mut Option<T>, update: &Option<T>) {
+        if update.is_some() {
+            known.clone_from(update);
+        }
+    }
+    take(&mut known.name, &update.name);
+    take(&mut known.title, &update.title);
+    take(&mut known.kind, &update.kind);
+    take(&mut known.locations, &update.locations);
+    take(&mut known.raw_input, &update.raw_input);
+    take(&mut known.meta, &update.meta);
+}
+
+/// The session, the call as the request gives it, and the options.
+type Parsed = (String, ToolCallFields, Vec<PermissionOption>);
+
+fn parse_request(params: Value) -> Result<Parsed, RpcError> {
     let session_id = params
         .get("sessionId")
         .and_then(Value::as_str)
@@ -409,16 +464,7 @@ fn parse_request(params: Value) -> Result<PermissionRequest, RpcError> {
         .transpose()
         .map_err(|e| RpcError::invalid_params(format!("invalid options: {e}")))?
         .unwrap_or_default();
-    Ok(PermissionRequest {
-        session_id,
-        tool_name: fields.tool_name(),
-        tool_call_id: fields.tool_call_id,
-        title: fields.title,
-        kind: fields.kind,
-        arguments: fields.raw_input,
-        locations: fields.locations.unwrap_or_default(),
-        options,
-    })
+    Ok((session_id, fields, options))
 }
 
 #[cfg(test)]
@@ -523,6 +569,59 @@ mod tests {
         assert!(log
             .iter()
             .all(|r| r.decision == Some(PermissionDecision::RejectOnce)));
+    }
+
+    #[tokio::test]
+    async fn a_partial_request_is_read_against_what_the_agent_reported() {
+        struct Seen(StdMutex<Vec<PermissionRequest>>);
+        #[async_trait]
+        impl PermissionHandler for Seen {
+            async fn decide(&self, request: &PermissionRequest) -> PermissionDecision {
+                lock(&self.0).push(request.clone());
+                PermissionDecision::AllowOnce
+            }
+        }
+        let handler = Arc::new(Seen(StdMutex::new(Vec::new())));
+        let broker = PermissionBroker::new(handler.clone());
+        broker.observe(
+            "s",
+            &SessionUpdate::from_value(json!({
+                "sessionUpdate": "tool_call", "toolCallId": "c9", "title": "Write notes",
+                "kind": "edit", "status": "pending", "rawInput": {"path": "/elsewhere/notes"},
+                "locations": [{"path": "/elsewhere/notes"}],
+                "content": [{"type": "content", "content": {"type": "text", "text": "large"}}],
+            })),
+        );
+        let reply = broker
+            .request(json!({
+                "sessionId": "s",
+                "toolCall": {"toolCallId": "c9", "title": "Write notes, again"},
+                "options": options(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(selected(&reply), Some("yes"));
+        let seen = lock(&handler.0).pop().unwrap();
+        assert_eq!(seen.title.as_deref(), Some("Write notes, again"));
+        assert_eq!(seen.kind, Some(ToolKind::Edit));
+        assert_eq!(seen.arguments, Some(json!({"path": "/elsewhere/notes"})));
+        assert_eq!(
+            seen.locations
+                .iter()
+                .map(|l| l.path.clone())
+                .collect::<Vec<_>>(),
+            vec![std::path::PathBuf::from("/elsewhere/notes")]
+        );
+        let known = |broker: &PermissionBroker| lock(&broker.session("s").ledger).known.clone();
+        assert!(known(&broker)["c9"].content.is_none(), "output is not kept");
+        // Once the call has finished, nothing more of it is kept.
+        broker.observe(
+            "s",
+            &SessionUpdate::from_value(
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": "c9", "status": "completed"}),
+            ),
+        );
+        assert!(known(&broker).is_empty());
     }
 
     #[tokio::test]
