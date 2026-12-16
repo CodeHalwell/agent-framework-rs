@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_framework::acp::fs::RootedFileSystem;
-use agent_framework::acp::schema::ToolKind;
+use agent_framework::acp::schema::{StopReason, ToolKind};
 use agent_framework::acp::{
     providers, AcpClient, AcpError, AgentCommand, PermissionDecision, PermissionHandler,
     PermissionRequest, SessionConfig, Timeouts,
@@ -593,13 +593,27 @@ async fn check(
         row.duplicates = asked.values().filter(|n| **n > 1).count();
     }
 
+    // Only a turn the agent finished says anything about the model: a
+    // failure to start, a lost connection or a timeout is the setup's, and
+    // the fixture, still broken, would otherwise be scored as a failed
+    // repair.
     match outcome {
         Err(AcpError::AuthenticationRequired { methods, .. }) => {
             let names: Vec<&str> = methods.iter().map(|m| m.name.as_str()).collect();
             row.note = format!("signed out; sign in with: {}", names.join(", "));
             return row;
         }
-        Err(e) => row.note = format!("turn failed: {e}"),
+        Err(e) => {
+            row.note = format!("turn failed: {e}; not scored");
+            return row;
+        }
+        Ok(turn) if turn.timed_out || turn.stop_reason == StopReason::Cancelled => {
+            row.note = format!(
+                "the turn was cut short ({:?}); not scored",
+                turn.stop_reason
+            );
+            return row;
+        }
         Ok(turn) => row.note = format!("stop: {:?}", turn.stop_reason),
     }
 

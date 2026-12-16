@@ -76,13 +76,17 @@ impl Summary {
     pub fn score(&self, scoring: &Scoring) -> Option<Score> {
         let verified = f64::from(self.passed + self.failed);
         let rated = f64::from(self.ratings) * scoring.rating_weight;
-        if self.passed + self.failed + self.ratings == 0 {
+        // Ratings weighted to nothing are no evidence, and a prior alone is
+        // not a score.
+        let evidence = verified + rated;
+        if evidence.is_nan() || evidence <= 0.0 {
             return None;
         }
+        let counted = self.passed + self.failed + if rated > 0.0 { self.ratings } else { 0 };
         let value = (f64::from(self.passed)
             + self.rating_total * scoring.rating_weight
             + scoring.prior * scoring.prior_strength)
-            / (verified + rated + scoring.prior_strength);
+            / (evidence + scoring.prior_strength);
         let mut parts = Vec::new();
         if self.passed + self.failed > 0 {
             parts.push(format!(
@@ -101,11 +105,42 @@ impl Summary {
         if self.unverified > 0 {
             parts.push(format!("{} unverified left unscored", self.unverified));
         }
-        Some(Score::new(
-            value,
-            self.passed + self.failed + self.ratings,
-            parts.join(", "),
-        ))
+        Some(Score::new(value, counted, parts.join(", ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ratings_weighted_to_nothing_give_no_score() {
+        let rated_only = Summary {
+            ratings: 3,
+            rating_total: 2.4,
+            ..Summary::default()
+        };
+        let ignoring_ratings = Scoring {
+            rating_weight: 0.0,
+            prior: 0.5,
+            prior_strength: 0.0,
+        };
+        assert_eq!(rated_only.score(&ignoring_ratings), None);
+        // With a prior to fall back on, still nothing: the prior is not
+        // evidence.
+        let with_prior = Scoring {
+            prior_strength: 1.0,
+            ..ignoring_ratings
+        };
+        assert_eq!(rated_only.score(&with_prior), None);
+        // Verifications still count, and the ratings are not.
+        let verified = Summary {
+            passed: 1,
+            ..rated_only
+        };
+        let score = verified.score(&ignoring_ratings).unwrap();
+        assert_eq!(score.value, 1.0);
+        assert_eq!(score.evidence, 1);
     }
 }
 
