@@ -20,8 +20,11 @@
 //!   fields instead of config options.
 //! - `model-exit` — the process exits while a model is being selected.
 //! - `model-ignored` — model selections are accepted but not applied.
+//! - `slow-select` — the first model selection is applied and answered
+//!   300 ms after it arrives; later ones at once.
 //! - `model-drift` — at the end of each prompt the agent goes back to its
-//!   first model, and says so in a `config_option_update`.
+//!   first model, and says so in a `config_option_update` (with
+//!   `legacy-models`, a `current_model_update`).
 //! - `replay-bug` — every prompt first re-asks permission for each call
 //!   already completed (including those replayed by `session/load`), then
 //!   asks for its new call twice at once.
@@ -71,6 +74,7 @@ struct Agent {
     sessions: Mutex<HashMap<String, Session>>,
     cancelled: Mutex<HashSet<String>>,
     cancel_notify: Notify,
+    selections: AtomicU64,
 }
 
 type Reply = Result<Value, (i64, String)>;
@@ -287,6 +291,12 @@ impl Agent {
                 if config == "model" && self.has("model-exit") {
                     std::process::exit(3);
                 }
+                if config == "model"
+                    && self.has("slow-select")
+                    && self.selections.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
                 let mut sessions = lock(&self.sessions);
                 let session = sessions
                     .get_mut(&session_id)
@@ -446,12 +456,13 @@ impl Agent {
                 session.model = MODELS[0].0.to_string();
                 self.config_options(session)
             });
-            if let Some(options) = options {
-                self.update(
-                    session_id,
-                    json!({"sessionUpdate": "config_option_update", "configOptions": options}),
-                )
-                .await;
+            let report = if self.has("legacy-models") {
+                json!({"sessionUpdate": "current_model_update", "currentModelId": MODELS[0].0})
+            } else {
+                json!({"sessionUpdate": "config_option_update", "configOptions": options})
+            };
+            if options.is_some() {
+                self.update(session_id, report).await;
             }
         }
         Ok(json!({
@@ -567,6 +578,7 @@ async fn serve(scenarios: HashSet<String>) {
         sessions: Mutex::new(HashMap::new()),
         cancelled: Mutex::new(HashSet::new()),
         cancel_notify: Notify::new(),
+        selections: AtomicU64::new(0),
     });
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Ok(Some(line)) = lines.next_line().await {

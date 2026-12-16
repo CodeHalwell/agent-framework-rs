@@ -24,7 +24,10 @@
 //! - **Never widened.** A decision is mapped to an option of the same or
 //!   narrower scope; if the agent offers none, the answer is `cancelled`.
 //! - **Cancellation.** Cancelling a turn answers every request still with
-//!   the host `cancelled`, as the protocol requires.
+//!   the host `cancelled`, as the protocol requires, and so is every request
+//!   that arrives after it until the session's next prompt starts. A closed
+//!   session starts no more prompts, so its requests are answered
+//!   `cancelled` from then on.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -236,6 +239,10 @@ struct Ledger {
     /// Decisions still with the host.
     pending: Vec<Pending>,
     next_pending: u64,
+    /// Set by a cancellation and cleared when the next prompt starts: a
+    /// request in between belongs to a turn being abandoned, and is answered
+    /// `cancelled` without asking.
+    cancelled: bool,
     log: Vec<PermissionRecord>,
 }
 
@@ -300,6 +307,17 @@ impl Default for SessionLedger {
     }
 }
 
+impl SessionLedger {
+    fn cancel(&self) {
+        // Under the ledger's lock, so a request sees either both the flag
+        // and the new generation or neither.
+        let mut ledger = lock(&self.ledger);
+        ledger.cancelled = true;
+        self.cancel.send_modify(|generation| *generation += 1);
+        drop(ledger);
+    }
+}
+
 fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -344,18 +362,24 @@ impl PermissionBroker {
         }
     }
 
-    /// Answer every request still with the host `cancelled`.
+    /// Answer every request still with the host `cancelled`, and every
+    /// request that arrives before the session's next prompt starts.
     pub fn cancel_session(&self, session_id: &str) {
-        let session = self.session(session_id);
-        session.cancel.send_modify(|generation| *generation += 1);
+        self.session(session_id).cancel();
     }
 
     /// Answer every pending request in every session `cancelled`.
     pub fn cancel_all(&self) {
         let sessions: Vec<_> = lock(&self.sessions).values().cloned().collect();
         for session in sessions {
-            session.cancel.send_modify(|generation| *generation += 1);
+            session.cancel();
         }
+    }
+
+    /// A prompt is about to start: the session's requests go to the host
+    /// again.
+    pub fn begin_turn(&self, session_id: &str) {
+        lock(&self.session(session_id).ledger).cancelled = false;
     }
 
     /// The answered requests for a session, in order.
@@ -412,6 +436,16 @@ impl PermissionBroker {
             option: option.map(|o| o.kind),
             source,
         };
+
+        if ledger.cancelled {
+            ledger.log.push(record(
+                Some(PermissionDecision::Cancel),
+                None,
+                DecisionSource::Cancelled,
+            ));
+            let reply = permission_outcome(None);
+            return Box::pin(async move { Ok(reply) });
+        }
 
         if ledger.status.get(&call).is_some_and(|s| s.is_terminal()) {
             let refusal = choose(PermissionDecision::RejectOnce, &parsed.options);
@@ -485,8 +519,8 @@ impl PermissionBroker {
                 (id, shared, DecisionSource::Host)
             }
         };
-        drop(ledger);
         let generation = *session.cancel.borrow();
+        drop(ledger);
         let waiter = Waiter {
             session: Some(session.clone()),
             id,
@@ -512,7 +546,7 @@ impl PermissionBroker {
                 }
             }
             let (decision, source) = if was_cancelled {
-                (decision, DecisionSource::Cancelled)
+                (PermissionDecision::Cancel, DecisionSource::Cancelled)
             } else if finished {
                 (PermissionDecision::RejectOnce, DecisionSource::Finished)
             } else {
@@ -824,6 +858,53 @@ mod tests {
         assert_eq!(broker.log("s")[0].source, DecisionSource::Cancelled);
     }
 
+    fn cancelled(reply: &Value) -> bool {
+        reply.pointer("/outcome/outcome").and_then(Value::as_str) == Some("cancelled")
+    }
+
+    #[tokio::test]
+    async fn a_grant_the_host_gave_before_a_cancel_is_not_sent_after_it() {
+        let handler = Arc::new(Counting(AtomicUsize::new(0), PermissionDecision::AllowOnce));
+        let broker = PermissionBroker::new(handler.clone());
+        let first = broker.request(request("c1"));
+        let joined = broker.request(request("c1"));
+        // The host allows, and the first request hears it...
+        assert_eq!(selected(&first.await.unwrap()), Some("yes"));
+        // ...but the turn is cancelled before the second is answered.
+        broker.cancel_session("s");
+        let reply = joined.await.unwrap();
+        assert!(cancelled(&reply), "{reply}");
+        let last = broker.log("s").pop().unwrap();
+        assert_eq!(last.source, DecisionSource::Cancelled);
+        assert_eq!(last.decision, Some(PermissionDecision::Cancel));
+        assert_eq!(last.option, None);
+    }
+
+    #[tokio::test]
+    async fn requests_after_a_cancel_are_cancelled_until_the_next_turn() {
+        let handler = Arc::new(Counting(AtomicUsize::new(0), PermissionDecision::AllowOnce));
+        let broker = PermissionBroker::new(handler.clone());
+        broker.cancel_session("s");
+        // The abandoned turn is still draining: its requests are not put to
+        // the host.
+        let reply = broker.request(request("c1")).await.unwrap();
+        assert!(cancelled(&reply), "{reply}");
+        assert_eq!(handler.0.load(Ordering::SeqCst), 0);
+        assert_eq!(broker.log("s")[0].source, DecisionSource::Cancelled);
+        // Nor is anything decided for the call.
+        assert!(lock(&broker.session("s").ledger).decided.is_empty());
+        // A new turn asks the host again.
+        broker.begin_turn("s");
+        let reply = broker.request(request("c1")).await.unwrap();
+        assert_eq!(selected(&reply), Some("yes"));
+        assert_eq!(handler.0.load(Ordering::SeqCst), 1);
+        // Shutting the client down cancels every session the same way.
+        broker.cancel_all();
+        let reply = broker.request(request("c2")).await.unwrap();
+        assert!(cancelled(&reply), "{reply}");
+        assert_eq!(handler.0.load(Ordering::SeqCst), 1);
+    }
+
     fn request_for(call: &str, path: &str) -> Value {
         json!({
             "sessionId": "s",
@@ -908,6 +989,7 @@ mod tests {
         assert!(lock(&broker.session("s").ledger).pending.is_empty());
         // The turn is cancelled; a later turn asks about the same call.
         broker.cancel_session("s");
+        broker.begin_turn("s");
         let reply = broker.request(request("c1")).await.unwrap();
         assert_eq!(selected(&reply), Some("yes"));
         assert_eq!(handler.0.load(Ordering::SeqCst), 2);

@@ -22,19 +22,23 @@ agents.
   over stdio. `AcpClient` launches an agent, negotiates capabilities and
   authenticates; `AcpSession` creates, loads or resumes a session, selects
   an exact model and mode (through config options, or the older
-  `set_model` / `set_mode` methods), streams message, thought, plan and
+  `set_model` / `set_mode` methods, where a selection the agent accepts
+  but has not reported is `SelectionStatus::Accepted` rather than
+  confirmed), streams message, thought, plan and
   tool-call updates, cancels and closes. A model the agent does not offer,
   a selection it ignores, a selection interrupted by the agent exiting and
   an `auth_required` answer are each a distinct `AcpError`, never a silent
   fallback. Permission requests go to a host `PermissionHandler` with the
   session id, tool call id, tool name, arguments, locations and options;
   the default refuses everything. Denial is honoured, a one-time grant is
-  not reused, cancelling a turn answers a pending request as cancelled, and
+  not reused, cancelling a turn answers a pending request as cancelled (and
+  any that arrive before the next prompt), and
   a tool call that has already finished is never put to the host again,
   including when the agent replays history after `session/load` (each
   answer is recorded with its `DecisionSource`). A turn dropped before it
-  ends is cancelled, and the session takes no new prompt until the agent
-  has answered the old one. Timeouts cover sending as well as waiting, and
+  ends is cancelled, and the session takes no new prompt or selection until
+  the agent has answered the old one; a selection let go of holds the
+  session until the agent answers it. Timeouts cover sending as well as waiting, and
   shutdown is not held up by an agent that has stopped reading.
   File-system requests are confined to the session's root
   (`RootedFileSystem`), symlinks included.

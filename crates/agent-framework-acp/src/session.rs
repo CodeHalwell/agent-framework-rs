@@ -14,10 +14,10 @@ use tokio::sync::{mpsc, oneshot, Mutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep};
 
-use crate::client::{AcpClient, ClientInner};
+use crate::client::{AcpClient, ClientInner, Routes};
 use crate::error::{AcpError, Result, SelectionKind};
 use crate::permissions::PermissionRecord;
-use crate::rpc::Response;
+use crate::rpc::{PendingResponse, Response};
 use crate::schema::{
     ContentBlock, LegacyModelState, McpServer, SessionConfigOption, SessionModeState, SessionSetup,
     SessionUpdate, StopReason,
@@ -143,11 +143,22 @@ pub struct TurnOutcome {
     pub raw: Value,
 }
 
+/// Where a model or mode selection made through this client stands.
 #[derive(Debug, Clone, Default)]
-pub(crate) enum Selection {
+#[non_exhaustive]
+pub enum SelectionStatus {
+    /// Nothing has been selected through this client.
     #[default]
     Unset,
+    /// Selected, and the agent reports it in effect.
     Confirmed(String),
+    /// Accepted by an agent that answers with nothing to check (the older
+    /// `session/set_model` and `session/set_mode`) and has reported nothing
+    /// since. Prompts run on it; once the agent reports the selection it is
+    /// confirmed, and once it reports anything else prompts are refused.
+    Accepted(String),
+    /// Failed, interrupted, or reported not applied: prompts are refused
+    /// until a selection succeeds.
     Failed(AcpError),
 }
 
@@ -156,8 +167,19 @@ pub(crate) struct SessionState {
     config_options: Vec<SessionConfigOption>,
     legacy_models: Option<LegacyModelState>,
     legacy_modes: Option<SessionModeState>,
-    model: Selection,
-    mode: Selection,
+    model: SelectionStatus,
+    mode: SelectionStatus,
+    /// How many times the agent has reported each kind's value, model
+    /// first: a report that arrives while a selection is asked for is
+    /// its answer, whatever the method returned.
+    reports: [u64; 2],
+}
+
+fn slot(kind: SelectionKind) -> usize {
+    match kind {
+        SelectionKind::Model => 0,
+        SelectionKind::Mode => 1,
+    }
 }
 
 /// How a choice is set.
@@ -226,18 +248,38 @@ impl SessionState {
         }
     }
 
-    fn selection(&self, kind: SelectionKind) -> &Selection {
+    fn selection(&self, kind: SelectionKind) -> &SelectionStatus {
         match kind {
             SelectionKind::Model => &self.model,
             SelectionKind::Mode => &self.mode,
         }
     }
 
-    fn selection_mut(&mut self, kind: SelectionKind) -> &mut Selection {
+    fn selection_mut(&mut self, kind: SelectionKind) -> &mut SelectionStatus {
         match kind {
             SelectionKind::Model => &mut self.model,
             SelectionKind::Mode => &mut self.mode,
         }
+    }
+
+    /// The agent has just reported `kind`'s value: a selection it accepted
+    /// without confirming is confirmed by the report, or found not applied.
+    fn note_report(&mut self, kind: SelectionKind) {
+        self.reports[slot(kind)] += 1;
+        let SelectionStatus::Accepted(requested) = self.selection(kind) else {
+            return;
+        };
+        let requested = requested.clone();
+        let reported = self.catalog(kind).and_then(|(c, _)| c.current);
+        *self.selection_mut(kind) = if reported.as_deref() == Some(requested.as_str()) {
+            SelectionStatus::Confirmed(requested)
+        } else {
+            SelectionStatus::Failed(AcpError::SelectionNotApplied {
+                kind,
+                requested,
+                reported,
+            })
+        };
     }
 }
 
@@ -248,8 +290,9 @@ pub(crate) struct SessionShared {
     pub events: Arc<Mutex<mpsc::UnboundedReceiver<SessionEvent>>>,
     pub replaying: AtomicBool,
     pub closed: AtomicBool,
-    /// Held for a selection, so they run one at a time.
-    selecting: Mutex<()>,
+    /// Held for a selection, so they run one at a time, and by a prompt
+    /// until it is sent.
+    selecting: Arc<Mutex<()>>,
     state: StdMutex<SessionState>,
 }
 
@@ -270,7 +313,7 @@ impl SessionShared {
             events: Arc::new(Mutex::new(rx)),
             replaying: AtomicBool::new(replaying),
             closed: AtomicBool::new(false),
-            selecting: Mutex::new(()),
+            selecting: Arc::new(Mutex::new(())),
             state: StdMutex::new(SessionState::default()),
         }
     }
@@ -308,25 +351,107 @@ impl SessionShared {
                     models.current_model_id = id.to_string();
                 }
             }
-            _ => {}
+            _ => return,
+        }
+        // What the update reports: a value is reported by the kind of
+        // update the session's catalog for it is read from.
+        for kind in [SelectionKind::Model, SelectionKind::Mode] {
+            let reports = matches!(
+                (update, state.catalog(kind)),
+                (
+                    SessionUpdate::ConfigOptionUpdate { .. },
+                    Some((_, Via::Config(_)))
+                ) | (
+                    SessionUpdate::CurrentModeUpdate { .. },
+                    Some((_, Via::LegacyMode))
+                ) | (SessionUpdate::Other { .. }, Some((_, Via::LegacyModel)))
+            );
+            if reports {
+                state.note_report(kind);
+            }
         }
     }
 
     pub(crate) fn reported(&self, kind: SelectionKind) -> Option<String> {
         lock(&self.state).catalog(kind).and_then(|(c, _)| c.current)
     }
+
+    /// Hold the session for a turn or a selection, which run one at a
+    /// time.
+    fn hold(self: &Arc<Self>, routes: &Arc<Routes>) -> Result<TurnGuard> {
+        let events = self
+            .events
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| AcpError::TurnInProgress)?;
+        Ok(TurnGuard {
+            events: Some(events),
+            shared: self.clone(),
+            routes: routes.clone(),
+        })
+    }
+
+    /// Whether a turn or a selection holds the session.
+    pub(crate) fn is_held(&self) -> bool {
+        self.events.try_lock().is_err()
+    }
+}
+
+/// A session held for a turn or a selection. Let go of once the session
+/// is closed, it gives up the session's registration: a close leaves that
+/// to whatever holds the session, so its id cannot be opened again while
+/// the agent may still be sending for this one.
+pub(crate) struct TurnGuard {
+    events: Option<OwnedMutexGuard<mpsc::UnboundedReceiver<SessionEvent>>>,
+    shared: Arc<SessionShared>,
+    routes: Arc<Routes>,
+}
+
+impl std::ops::Deref for TurnGuard {
+    type Target = mpsc::UnboundedReceiver<SessionEvent>;
+
+    fn deref(&self) -> &Self::Target {
+        self.events.as_ref().expect("held until dropped")
+    }
+}
+
+impl std::ops::DerefMut for TurnGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.events.as_mut().expect("held until dropped")
+    }
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        // Let go of before looking, so that of this and a close finding
+        // the session held, one at least gives up the registration.
+        drop(self.events.take());
+        if self.shared.closed.load(Ordering::SeqCst) {
+            self.routes.unregister(&self.shared);
+        }
+    }
 }
 
 /// Close one session: `session/close` where supported, answering its
-/// pending permission requests `cancelled` first.
+/// pending permission requests `cancelled` first, and cancelling a turn
+/// still running.
 pub(crate) async fn close_shared(inner: &ClientInner, shared: &SessionShared) -> CloseOutcome {
     if shared.closed.swap(true, Ordering::SeqCst) {
         return CloseOutcome::AlreadyClosed;
     }
     // Unregistered however this ends, the caller letting go included, so
-    // the id can be loaded or resumed again.
+    // the id can be loaded or resumed again; or, while a turn or a
+    // selection holds the session, when that lets go.
     let _unregister = Unregister { inner, shared };
     inner.broker.cancel_session(&shared.id);
+    // Not every agent closes sessions, and one that does may not stop a
+    // turn for it: the turn is cancelled as the protocol says to.
+    if shared.is_held() && !inner.rpc.is_closed() {
+        let notify = inner
+            .rpc
+            .notify("session/cancel", json!({"sessionId": shared.id}));
+        let _ = tokio::time::timeout(inner.timeouts.cancel_grace, notify).await;
+    }
     let outcome = if inner.init.agent_capabilities.supports_close() && !inner.rpc.is_closed() {
         match inner
             .rpc
@@ -356,7 +481,37 @@ struct Unregister<'a> {
 
 impl Drop for Unregister<'_> {
     fn drop(&mut self) {
-        self.inner.routes.unregister(self.shared);
+        // Held, the session is given up by its holder when that lets go.
+        if !self.shared.is_held() {
+            self.inner.routes.unregister(self.shared);
+        }
+    }
+}
+
+/// A selection being asked for. Let go of before the agent answers, it
+/// keeps the session until the answer comes or the request's deadline
+/// passes: the request may still change what the agent has, so no other
+/// selection or turn may start on the strength of what is known now.
+struct Selecting {
+    gate: Option<OwnedMutexGuard<()>>,
+    turn: Option<TurnGuard>,
+    asked: Option<(PendingResponse, Instant)>,
+}
+
+impl Drop for Selecting {
+    fn drop(&mut self) {
+        let Some((mut pending, deadline)) = self.asked.take() else {
+            return;
+        };
+        let (gate, turn) = (self.gate.take(), self.turn.take());
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = tokio::time::timeout_at(deadline, &mut pending.rx).await;
+                drop(pending);
+                drop(turn);
+                drop(gate);
+            });
+        }
     }
 }
 
@@ -409,12 +564,18 @@ impl AcpSession {
         self.shared.reported(SelectionKind::Model)
     }
 
-    /// The model this client selected and the agent confirmed.
+    /// The model this client selected and the agent confirmed. A model
+    /// the agent only accepted is not here: see [`AcpSession::selection`].
     pub fn selected_model(&self) -> Option<String> {
         match &lock(&self.shared.state).model {
-            Selection::Confirmed(id) => Some(id.clone()),
+            SelectionStatus::Confirmed(id) => Some(id.clone()),
             _ => None,
         }
+    }
+
+    /// Where the selection of `kind` made through this client stands.
+    pub fn selection(&self, kind: SelectionKind) -> SelectionStatus {
+        lock(&self.shared.state).selection(kind).clone()
     }
 
     /// Every permission request answered in this session, in order.
@@ -445,17 +606,23 @@ impl AcpSession {
     /// Select exactly `model`. Fails with
     /// [`AcpError::UnsupportedSelection`] if the agent does not offer it
     /// (or offers no choice), and with [`AcpError::SelectionNotApplied`] if
-    /// it accepts but reports something else. If the request is interrupted
-    /// the session refuses prompts until a selection succeeds. Selections
-    /// on a session, from any of its handles, run one at a time. Once the
-    /// session is closed they fail with [`AcpError::SessionClosed`].
+    /// it reports something else. Selections on a session, from any of its
+    /// handles, run one at a time, and not while a turn runs
+    /// ([`AcpError::TurnInProgress`]). Once the session is closed they fail
+    /// with [`AcpError::SessionClosed`].
+    ///
+    /// If the call fails or is let go of before the agent answers, the
+    /// session refuses prompts until a selection succeeds. One let go of
+    /// keeps the session until the agent answers it or its deadline
+    /// passes, so a later selection cannot be overtaken by it.
     ///
     /// Where the agent offers config options, its answer reports what is in
     /// effect and that report is the confirmation. Agents that offer only
     /// the older `models` / `modes` fields answer `session/set_model` and
-    /// `session/set_mode` with nothing to check, so there their acceptance
-    /// is all the confirmation the protocol allows. Either way, if the agent
-    /// later reports something else, the next prompt is refused.
+    /// `session/set_mode` with nothing to check: there a selection is
+    /// [`SelectionStatus::Accepted`] until the agent reports the value.
+    /// Either way, once the agent reports something other than the
+    /// selection, the next prompt is refused.
     pub async fn select_model(&self, model: &str) -> Result<()> {
         self.select(SelectionKind::Model, model).await
     }
@@ -470,8 +637,11 @@ impl AcpSession {
         self.ensure_open()?;
         // One at a time: what one selection's answer confirms is then what
         // the agent has, with no other request outstanding to change it.
-        let _one_at_a_time = self.shared.selecting.lock().await;
+        let gate = self.shared.selecting.clone().lock_owned().await;
         self.ensure_open()?;
+        // Not while a turn runs: it started on the choices then in effect,
+        // and keeps them to the end.
+        let turn = self.shared.hold(&inner.routes)?;
         let found = lock(&self.shared.state).catalog(kind);
         let Some((catalog, via)) = found else {
             return Err(AcpError::UnsupportedSelection {
@@ -505,18 +675,36 @@ impl AcpSession {
         // before the request, so a caller that abandons this call (drops
         // the future) leaves the session refusing prompts, not trusting a
         // selection the agent may since have changed.
-        let previous = std::mem::replace(
-            lock(&self.shared.state).selection_mut(kind),
-            Selection::Failed(AcpError::SelectionInterrupted {
-                kind,
-                requested: requested.to_string(),
-                reason: "the call was abandoned before the agent answered".into(),
-            }),
-        );
-        let result = inner
-            .rpc
-            .request(method, params, Some(inner.timeouts.request))
-            .await;
+        let (previous, reports_before) = {
+            let mut state = lock(&self.shared.state);
+            let previous = std::mem::replace(
+                state.selection_mut(kind),
+                SelectionStatus::Failed(AcpError::SelectionInterrupted {
+                    kind,
+                    requested: requested.to_string(),
+                    reason: "the call was abandoned before the agent answered".into(),
+                }),
+            );
+            (previous, state.reports[slot(kind)])
+        };
+        let mut flight = Selecting {
+            gate: Some(gate),
+            turn: Some(turn),
+            asked: None,
+        };
+        let deadline = Instant::now() + inner.timeouts.request;
+        let sent = tokio::time::timeout_at(deadline, inner.rpc.send_request(method, params))
+            .await
+            .unwrap_or_else(|_| Err(AcpError::Timeout(method.to_string())));
+        let result = match sent {
+            Ok(pending) => {
+                let (pending, _) = flight.asked.insert((pending, deadline));
+                inner.rpc.response(method, pending, Some(deadline)).await
+            }
+            Err(error) => Err(error),
+        };
+        // Answered, or given up on: nothing is left to wait for.
+        flight.asked = None;
         let mut state = lock(&self.shared.state);
         let response = match result {
             Ok(response) => response,
@@ -531,44 +719,39 @@ impl AcpSession {
                     requested: requested.to_string(),
                     reason: error.to_string(),
                 };
-                *state.selection_mut(kind) = Selection::Failed(failure.clone());
+                *state.selection_mut(kind) = SelectionStatus::Failed(failure.clone());
                 return Err(failure);
             }
         };
-        match via {
-            Via::Config(_) => {
-                if let Some(options) = response
-                    .get("configOptions")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value::<Vec<SessionConfigOption>>(v).ok())
-                {
-                    state.config_options = options;
-                }
-            }
-            // The older methods answer with nothing to check: acceptance is
-            // the only confirmation there is, until the agent reports again.
-            Via::LegacyModel => {
-                if let Some(models) = &mut state.legacy_models {
-                    models.current_model_id = requested.to_string();
-                }
-            }
-            Via::LegacyMode => {
-                if let Some(modes) = &mut state.legacy_modes {
-                    modes.current_mode_id = requested.to_string();
-                }
+        if let Via::Config(_) = via {
+            if let Some(options) = response
+                .get("configOptions")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<SessionConfigOption>>(v).ok())
+            {
+                state.config_options = options;
             }
         }
         let reported = state.catalog(kind).and_then(|(c, _)| c.current);
-        if reported.as_deref() != Some(requested) {
+        // The older methods answer with nothing to check. Unless the agent
+        // reported the value while it was being asked, what is known is
+        // only that it accepted.
+        let unconfirmable =
+            !matches!(via, Via::Config(_)) && state.reports[slot(kind)] == reports_before;
+        let selection = if reported.as_deref() == Some(requested) {
+            SelectionStatus::Confirmed(requested.to_string())
+        } else if unconfirmable {
+            SelectionStatus::Accepted(requested.to_string())
+        } else {
             let failure = AcpError::SelectionNotApplied {
                 kind,
                 requested: requested.to_string(),
                 reported,
             };
-            *state.selection_mut(kind) = Selection::Failed(failure.clone());
+            *state.selection_mut(kind) = SelectionStatus::Failed(failure.clone());
             return Err(failure);
-        }
-        *state.selection_mut(kind) = Selection::Confirmed(requested.to_string());
+        };
+        *state.selection_mut(kind) = selection;
         Ok(())
     }
 
@@ -590,8 +773,8 @@ impl AcpSession {
             let state = lock(&self.shared.state);
             for kind in [SelectionKind::Mode, SelectionKind::Model] {
                 match &state.selection(kind) {
-                    Selection::Failed(error) => return Err(error.clone()),
-                    Selection::Confirmed(selected) => {
+                    SelectionStatus::Failed(error) => return Err(error.clone()),
+                    SelectionStatus::Confirmed(selected) => {
                         let reported = state.catalog(kind).and_then(|(c, _)| c.current);
                         if reported.as_deref() != Some(selected.as_str()) {
                             return Err(AcpError::SelectionNotApplied {
@@ -601,16 +784,18 @@ impl AcpSession {
                             });
                         }
                     }
-                    Selection::Unset => {}
+                    SelectionStatus::Accepted(_) | SelectionStatus::Unset => {}
                 }
             }
         }
-        let events = self
-            .shared
-            .events
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| AcpError::TurnInProgress)?;
+        let events = self.shared.hold(&inner.routes)?;
+        // The session's permission requests go to the host again. A close
+        // that came first keeps them refused.
+        inner.broker.begin_turn(&self.shared.id);
+        if let Err(error) = self.ensure_open() {
+            inner.broker.cancel_session(&self.shared.id);
+            return Err(error);
+        }
         // The prompt timeout covers sending it too: an agent that has
         // stopped reading cannot hold the call here.
         let deadline = inner
@@ -633,7 +818,7 @@ impl AcpSession {
             inner,
             events: Some(events),
             events_open: true,
-            response: Some(pending.rx),
+            response: Some(pending),
             outcome: None,
             deadline_at: deadline,
             deadline: deadline.map(|at| Box::pin(tokio::time::sleep_until(at))),
@@ -704,9 +889,9 @@ pub struct PromptTurn {
     inner: Arc<ClientInner>,
     /// The session's update stream, held for the turn: `None` only once
     /// handed to the drain on drop.
-    events: Option<OwnedMutexGuard<mpsc::UnboundedReceiver<SessionEvent>>>,
+    events: Option<TurnGuard>,
     events_open: bool,
-    response: Option<oneshot::Receiver<Response>>,
+    response: Option<PendingResponse>,
     outcome: Option<Result<TurnOutcome>>,
     /// When the agent must have answered by.
     deadline_at: Option<Instant>,
@@ -788,8 +973,8 @@ impl PromptTurn {
 
     /// Take the answer if it has come.
     fn poll_response(&mut self, cx: &mut Context<'_>) {
-        if let Some(rx) = self.response.as_mut() {
-            if let Poll::Ready(received) = Pin::new(rx).poll(cx) {
+        if let Some(pending) = self.response.as_mut() {
+            if let Poll::Ready(received) = Pin::new(&mut pending.rx).poll(cx) {
                 // Late is judged by when the answer came, not by when the
                 // reader got round to it.
                 if let (Ok(response), Some(deadline)) = (&received, self.deadline_at) {
@@ -920,7 +1105,7 @@ impl Drop for PromptTurn {
             }
             return;
         };
-        // A closed session's id is not this turn's to cancel any more.
+        // A closed session's turn was cancelled by the close.
         let closed = self.shared.closed.load(Ordering::SeqCst);
         if !closed {
             self.inner.broker.cancel_session(&self.shared.id);
@@ -951,8 +1136,8 @@ async fn drain_abandoned_turn(
     session_id: String,
     send_cancel: bool,
     cancel_write: Option<JoinHandle<()>>,
-    mut events: OwnedMutexGuard<mpsc::UnboundedReceiver<SessionEvent>>,
-    mut response: oneshot::Receiver<Response>,
+    mut events: TurnGuard,
+    mut response: PendingResponse,
 ) {
     // Sent while the session is still held, so it cannot reach a later
     // turn. Bounded: an agent that has stopped reading cannot hold it.
@@ -968,7 +1153,7 @@ async fn drain_abandoned_turn(
     loop {
         tokio::select! {
             // Answered, or the connection ended.
-            _ = &mut response => break,
+            _ = &mut response.rx => break,
             event = events.recv() => {
                 if event.is_none() {
                     break;

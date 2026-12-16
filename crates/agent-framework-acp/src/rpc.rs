@@ -222,7 +222,8 @@ impl RpcConnection {
 
     /// Wait for the answer to a request sent with
     /// [`send_request`](Self::send_request), until `deadline`. Dropping
-    /// the future leaves `response` with the caller, still waiting.
+    /// the future leaves `response` with the caller, still waiting; once
+    /// the caller drops `response` too, an answer is no longer waited for.
     pub async fn response(
         &self,
         method: &str,
@@ -248,11 +249,6 @@ impl RpcConnection {
             }) => Err(AcpError::rpc(method, error)),
             Err(_) => Err(self.closed_error()),
         }
-    }
-
-    /// Stop waiting for `response`: an answer arriving later is ignored.
-    pub fn forget(&self, response: &PendingResponse) {
-        lock(&self.pending).remove(&response.id);
     }
 
     /// Send a request now; its response arrives on the returned receiver.
@@ -284,7 +280,11 @@ impl RpcConnection {
             });
         }
         withdraw.disarm();
-        Ok(PendingResponse { id, rx })
+        Ok(PendingResponse {
+            id,
+            rx,
+            pending: self.pending.clone(),
+        })
     }
 
     /// Send a notification.
@@ -340,9 +340,19 @@ impl Drop for Withdraw<'_> {
     }
 }
 
+/// The answer to a sent request, still to come. Dropped, it stops waiting:
+/// the entry goes from the pending table, and an answer arriving later is
+/// ignored rather than kept until the connection ends.
 pub(crate) struct PendingResponse {
     id: u64,
     pub rx: oneshot::Receiver<Response>,
+    pending: Pending,
+}
+
+impl Drop for PendingResponse {
+    fn drop(&mut self) {
+        lock(&self.pending).remove(&self.id);
+    }
 }
 
 struct ReaderState {

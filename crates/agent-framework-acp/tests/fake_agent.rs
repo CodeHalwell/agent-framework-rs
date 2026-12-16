@@ -8,8 +8,8 @@ use std::time::Duration;
 use agent_framework_acp::schema::{SessionUpdate, StopReason, ToolCallStatus};
 use agent_framework_acp::{
     AcpAgent, AcpClient, AcpError, AgentCommand, CloseOutcome, DecisionSource, PermissionDecision,
-    PermissionHandler, PermissionRequest, SelectionKind, SessionConfig, SessionEvent,
-    ShutdownPolicy, Timeouts,
+    PermissionHandler, PermissionRequest, SelectionKind, SelectionStatus, SessionConfig,
+    SessionEvent, ShutdownPolicy, Timeouts,
 };
 use agent_framework_core::agent::SupportsAgentRun;
 use agent_framework_core::types::Message;
@@ -303,7 +303,13 @@ async fn legacy_model_fields_are_selected_through_set_model() {
         .new_session(SessionConfig::new(&dir).model("fake-deep").mode("code"))
         .await
         .unwrap();
-    assert_eq!(session.reported_model().as_deref(), Some("fake-deep"));
+    // The older methods answer with nothing to check: the selection is
+    // accepted, not confirmed, and the agent's report is left as it was.
+    assert_eq!(session.reported_model().as_deref(), Some("fake-fast"));
+    assert_eq!(session.selected_model(), None);
+    assert!(
+        matches!(session.selection(SelectionKind::Model), SelectionStatus::Accepted(m) if m == "fake-deep")
+    );
     let (events, _) = session
         .prompt_text("hi")
         .await
@@ -1318,4 +1324,130 @@ async fn the_agent_adapter_surfaces_setup_failures() {
         .cwd(&dir)
         .build();
     assert!(missing.run(vec![Message::user("x")], None).await.is_err());
+}
+
+#[tokio::test]
+async fn a_legacy_selection_the_agent_reports_otherwise_stops_the_next_prompt() {
+    let dir = workspace("legacy-drift");
+    let client = connect(
+        &["legacy-models", "model-drift"],
+        Host::new(PermissionDecision::AllowOnce),
+    )
+    .await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    session.select_model("fake-deep").await.unwrap();
+    let (events, _) = session
+        .prompt_text("first")
+        .await
+        .unwrap()
+        .collect_all()
+        .await
+        .unwrap();
+    assert!(text_of(&events).contains("[fake-deep]"));
+    // The agent then reported its first model: the accepted selection was
+    // not what it ran on, and the next prompt is refused.
+    let refused = session.prompt_text("second").await.map(|_| ()).unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            AcpError::SelectionNotApplied { requested, reported, .. }
+                if requested == "fake-deep" && reported.as_deref() == Some("fake-fast")
+        ),
+        "{refused}"
+    );
+    assert!(matches!(
+        session.selection(SelectionKind::Model),
+        SelectionStatus::Failed(_)
+    ));
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_selection_is_refused_while_a_turn_runs() {
+    let dir = workspace("select-in-turn");
+    let client = connect(&["slow"], Host::new(PermissionDecision::AllowOnce)).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let mut turn = session.prompt_text("held").await.unwrap();
+    turn.next().await.unwrap();
+    // From another handle, mid-turn: the turn keeps the model it began on.
+    let refused = session.clone().select_model("fake-deep").await.unwrap_err();
+    assert!(matches!(refused, AcpError::TurnInProgress), "{refused}");
+    assert!(matches!(
+        session.selection(SelectionKind::Model),
+        SelectionStatus::Unset
+    ));
+    turn.cancel().await.unwrap();
+    turn.finish().await.unwrap();
+    session.select_model("fake-deep").await.unwrap();
+    assert_eq!(session.selected_model().as_deref(), Some("fake-deep"));
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
+async fn an_abandoned_selection_is_not_overtaken_by_the_next() {
+    let dir = workspace("abandoned-select");
+    let client = connect(&["slow-select"], Host::new(PermissionDecision::AllowOnce)).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    // Sent, then let go of; the agent applies it 300 ms later.
+    let mut abandoned = Box::pin(session.select_model("fake-deep"));
+    assert!(futures::poll!(&mut abandoned).is_pending());
+    drop(abandoned);
+    // The next selection waits for the agent to answer the first, so it is
+    // the one in effect afterwards.
+    session.select_model("fake-fast").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (events, _) = session
+        .prompt_text("which model")
+        .await
+        .unwrap()
+        .collect_all()
+        .await
+        .unwrap();
+    assert!(
+        text_of(&events).contains("[fake-fast]"),
+        "{}",
+        text_of(&events)
+    );
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
+async fn closing_without_session_close_cancels_the_turn_and_keeps_the_id_until_it_ends() {
+    let dir = workspace("close-in-turn");
+    let client = connect(
+        &["slow", "no-close"],
+        Host::new(PermissionDecision::AllowOnce),
+    )
+    .await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let id = session.id().to_string();
+    let mut turn = session.prompt_text("held").await.unwrap();
+    turn.next().await.unwrap();
+    assert_eq!(session.close().await.unwrap(), CloseOutcome::NotSupported);
+    // The turn still holds the id: the agent may still be sending for it.
+    let early = tokio::time::timeout(
+        Duration::from_millis(300),
+        client.load_session(&id, SessionConfig::new(&dir)),
+    )
+    .await;
+    assert!(early.is_err(), "the id was reopened while its turn ran");
+    // The close cancelled the turn, which the agent does not end otherwise.
+    let outcome = tokio::time::timeout(Duration::from_secs(5), turn.finish())
+        .await
+        .expect("the close cancelled the turn")
+        .unwrap();
+    assert_eq!(outcome.stop_reason, StopReason::Cancelled);
+    // Ended, the turn gave the id up.
+    let (reopened, _) = client
+        .load_session(&id, SessionConfig::new(&dir))
+        .await
+        .unwrap();
+    reopened
+        .prompt_text("quick")
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert!(client.shutdown().await.is_clean());
 }

@@ -656,19 +656,21 @@ impl Drop for Opening<'_> {
         let waiting = self.asked.take();
         match (waiting, tokio::runtime::Handle::try_current()) {
             (Some((mut pending, deadline)), Ok(runtime)) => {
-                let rpc = self.inner.rpc.clone();
                 let routes = self.inner.routes.clone();
                 let shared = self.shared.clone();
                 runtime.spawn(async move {
-                    if tokio::time::timeout_at(deadline, &mut pending.rx)
-                        .await
-                        .is_err()
-                    {
-                        rpc.forget(&pending);
+                    // Dropped here, answered or not, so a late answer is
+                    // not waited for.
+                    let _ = tokio::time::timeout_at(deadline, &mut pending.rx).await;
+                    drop(pending);
+                    if !shared.is_held() {
+                        routes.unregister(&shared);
                     }
-                    routes.unregister(&shared);
                 });
             }
+            // A selection still asked for gives the session up when it
+            // lets go.
+            _ if self.shared.is_held() => {}
             _ => self.inner.routes.unregister(&self.shared),
         }
     }

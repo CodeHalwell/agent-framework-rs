@@ -109,7 +109,8 @@ pub use permissions::{
     PermissionRecord, PermissionRequest, RejectAll,
 };
 pub use session::{
-    AcpSession, Catalog, Choice, CloseOutcome, PromptTurn, SessionConfig, SessionEvent, TurnOutcome,
+    AcpSession, Catalog, Choice, CloseOutcome, PromptTurn, SelectionStatus, SessionConfig,
+    SessionEvent, TurnOutcome,
 };
 
 pub use agent_framework_sandbox::{
