@@ -12,12 +12,15 @@
 //! - a subscription-only [`Router`] that leaves a paid API out, and says why;
 //! - an ACP session on the chosen candidate's exact model, its permission
 //!   requests decided by the host, and a clean shutdown report;
-//! - a [`RunJournal`] attempt with its edit claimed, so a restart could not
-//!   apply it twice;
-//! - an independent check of the edit, recorded in a [`LearningStore`];
+//! - the agent working on a scratch copy of the workspace, and an
+//!   independent check of its edit there, recorded in a [`LearningStore`];
+//! - a [`RunJournal`] attempt that claims the edit before applying it to the
+//!   workspace, so a restart could not apply it twice, and that records a
+//!   failed check as a failed attempt;
 //! - a reviewer's rating changing the next route for that task class, and
 //!   no other.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -106,9 +109,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let selection = router.route(&task, &store.scores(View::Real))?;
     println!("Route for run-1:\n{}", selection.explain());
 
-    // Run it, journalled.
-    let workspace = root.join("run-1");
+    // The agent works on a scratch copy of the workspace; its edit reaches
+    // the workspace itself only once it has been checked and claimed.
+    let workspace = root.join("workspace");
     std::fs::create_dir_all(&workspace)?;
+    std::fs::write(workspace.join("notes.txt"), "Scheduler notes\n")?;
+    let scratch = root.join("run-1");
+    copy_files(&workspace, &scratch)?;
+
+    // Run it, journalled.
     let attempt = journal.begin(&selection)?;
     let host = Arc::new(Host::default());
     let client = AcpClient::builder(command_for(&selection)?)
@@ -116,7 +125,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .connect()
         .await?;
     let session = client
-        .new_session(SessionConfig::new(&workspace).model(&selection.chosen.model))
+        .new_session(SessionConfig::new(&scratch).model(&selection.chosen.model))
         .await?;
     let (_, outcome) = session
         .prompt_text("Make the scheduler run dependencies first.")
@@ -135,11 +144,29 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Check the work ourselves rather than trusting the agent's account.
-    let edited = std::fs::read(workspace.join("notes.txt")).unwrap_or_default();
-    let claim = journal.claim_edit("run-1", attempt, &edit_digest(&edited))?;
-    assert_eq!(claim, EditClaim::Claimed);
-    let verified = verify(&workspace);
-    journal.finish("run-1", attempt, AttemptOutcome::Succeeded)?;
+    let verified = verify(&scratch);
+    if verified {
+        // Claim the edit before applying it: should this process die in
+        // between, recovery finds the claim and never applies it again.
+        let patch = changed_files(&workspace, &scratch)?;
+        let digest = edit_digest(&serde_json::to_vec(&patch)?);
+        match journal.claim_edit("run-1", attempt, &digest)? {
+            EditClaim::Claimed => {
+                for (name, content) in &patch {
+                    std::fs::write(workspace.join(name), content)?;
+                }
+            }
+            EditClaim::AlreadyApplied { attempt: earlier } => {
+                println!("  attempt {earlier} already applied this edit; not applying it again");
+            }
+        }
+        journal.finish("run-1", attempt, AttemptOutcome::Succeeded)?;
+    } else {
+        // Nothing reached the workspace, and the run stays open to another
+        // attempt.
+        let reason = "the independent check failed".to_string();
+        journal.finish("run-1", attempt, AttemptOutcome::Failed { reason })?;
+    }
     let key = SignalKey::new(&task.key, &selection.chosen, "run-1");
     store.record_verification(Verification::new(
         "run-1:check",
@@ -173,7 +200,41 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn verify(workspace: &Path) -> bool {
-    std::fs::read_to_string(workspace.join("notes.txt"))
+fn verify(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("notes.txt"))
         .is_ok_and(|text| text.contains("Make the scheduler run dependencies first."))
+}
+
+/// Copies the workspace's files into a fresh scratch directory. The
+/// workspace here is flat; a real host would copy the whole tree, or use a
+/// git worktree.
+fn copy_files(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            std::fs::copy(entry.path(), to.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The agent's patch: each file in `scratch` whose content differs from the
+/// workspace's, with its new content. Kept in name order, so that the same
+/// patch always has the same digest. (Deletions are not looked for; this
+/// agent only edits.)
+fn changed_files(workspace: &Path, scratch: &Path) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
+    let mut patch = BTreeMap::new();
+    for entry in std::fs::read_dir(scratch)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let content = std::fs::read(entry.path())?;
+        let before = std::fs::read(workspace.join(entry.file_name())).ok();
+        if before.as_ref() != Some(&content) {
+            patch.insert(entry.file_name().to_string_lossy().into_owned(), content);
+        }
+    }
+    Ok(patch)
 }

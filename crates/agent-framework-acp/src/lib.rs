@@ -5,20 +5,30 @@
 //! work ends.
 //!
 //! ```no_run
+//! use std::path::Path;
 //! use std::sync::Arc;
 //! use agent_framework_acp::{
-//!     providers, AcpClient, PermissionDecision, PermissionFn, SessionConfig,
+//!     providers, schema::ToolKind, AcpClient, PermissionDecision, PermissionFn,
+//!     PermissionRequest, SessionConfig,
 //! };
 //! use futures::StreamExt;
 //!
-//! # async fn demo() -> agent_framework_acp::Result<()> {
+//! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+//! let workspace = std::fs::canonicalize("/work/repo")?;
 //! let client = AcpClient::builder(providers::CODEX.subscription_command())
-//!     .permission_handler(Arc::new(PermissionFn(|request: agent_framework_acp::PermissionRequest| async move {
-//!         // Allow edits inside the workspace; refuse everything else.
-//!         if request.kind == Some(agent_framework_acp::schema::ToolKind::Edit) {
-//!             PermissionDecision::AllowOnce
-//!         } else {
-//!             PermissionDecision::RejectOnce
+//!     .permission_handler(Arc::new(PermissionFn(move |request: PermissionRequest| {
+//!         // Allow an edit only when every file it names is in the workspace
+//!         // once `..` and symbolic links are resolved; refuse the rest.
+//!         let inside = |file: &Path| {
+//!             !file.is_symlink()
+//!                 && file.parent().and_then(|dir| dir.canonicalize().ok())
+//!                     .is_some_and(|dir| dir.starts_with(&workspace))
+//!         };
+//!         let allowed = request.kind == Some(ToolKind::Edit)
+//!             && !request.locations.is_empty()
+//!             && request.locations.iter().all(|l| inside(&l.path));
+//!         async move {
+//!             if allowed { PermissionDecision::AllowOnce } else { PermissionDecision::RejectOnce }
 //!         }
 //!     })))
 //!     .connect()

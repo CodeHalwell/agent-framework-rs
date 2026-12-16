@@ -20,15 +20,16 @@
 //!   as `_`) — select this exact model; the run fails rather than use another.
 //! - `AF_ACP_LIVE_AGENT=/path/to/agent` — run that command as the only
 //!   provider instead, for trying the check against any ACP agent.
-//! - `AF_ACP_LIVE_TIMEOUT_SECS=900` — the limit on one turn.
+//! - `AF_ACP_LIVE_TIMEOUT_SECS=900` — the limit on one turn, and on the
+//!   test run that verifies it.
 //!
 //! The check fails (exit 1) if any agent's call reaches the host for
-//! approval twice, or any process an agent started is still running after
-//! its shutdown. Agents that are signed out are reported and skipped.
+//! approval twice, or any process an agent or the verifying test run
+//! started is still running after it was shut down. Agents that are signed
+//! out are reported and skipped.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,7 +41,11 @@ use agent_framework::acp::{
 };
 use agent_framework::learning::{LearningStore, Outcome, SignalKey, Verification, View};
 use agent_framework::router::{CandidateId, TaskKey};
+use agent_framework::sandbox::{
+    ExecutionBoundary, LaunchSpec, LocalProcessBoundary, ShutdownPolicy,
+};
 use async_trait::async_trait;
+use serde_json::Value;
 
 struct Fixture {
     class: &'static str,
@@ -249,12 +254,57 @@ fn money_is_neither_made_nor_lost() {
 "#,
 };
 
-/// Decides permissions for one run: work inside the fixture is allowed once,
-/// network fetches and anything touching paths outside it are refused. Counts
-/// how often the host is asked about each call.
+/// Decides permissions for one run, refusing whatever it cannot place. It
+/// allows, once:
+///
+/// - reads, searches and edits that name at least one path, when every path
+///   named resolves inside the fixture;
+/// - running the fixture's tests there (see [`is_test_command`]).
+///
+/// Everything else is refused: calls that name no path, paths that lead out
+/// of the fixture, network fetches, other commands, mode switches, and calls
+/// of any other kind or of none. It counts how often it is asked about each
+/// call.
 struct Host {
+    /// The fixture, with symbolic links resolved.
     workspace: PathBuf,
     asked: Mutex<HashMap<String, usize>>,
+}
+
+impl Host {
+    /// Whether `request` may run, and if not, why.
+    fn judge(&self, request: &PermissionRequest) -> Result<(), &'static str> {
+        if !request.locations.iter().all(|l| self.contains(&l.path)) {
+            return Err("names a path outside the fixture");
+        }
+        match request.kind {
+            // Naming no path, such a call could reach anywhere.
+            Some(ToolKind::Read | ToolKind::Search | ToolKind::Edit)
+                if request.locations.is_empty() =>
+            {
+                Err("names no path")
+            }
+            Some(ToolKind::Read | ToolKind::Search | ToolKind::Edit) => Ok(()),
+            Some(ToolKind::Execute) => {
+                let arguments = request.arguments.as_ref();
+                if !command_line(arguments).is_some_and(|line| is_test_command(&line)) {
+                    return Err("runs a command other than the tests");
+                }
+                // A command runs in the session's directory, the fixture,
+                // unless the call names another.
+                match arguments.and_then(|a| a.get("cwd")).and_then(Value::as_str) {
+                    Some(dir) if !self.contains(Path::new(dir)) => Err("runs outside the fixture"),
+                    _ => Ok(()),
+                }
+            }
+            _ => Err("not a kind of call this check allows"),
+        }
+    }
+
+    /// Whether `path`, taken from the fixture when relative, leads into it.
+    fn contains(&self, path: &Path) -> bool {
+        resolve(&self.workspace, path).is_some_and(|real| real.starts_with(&self.workspace))
+    }
 }
 
 #[async_trait]
@@ -266,17 +316,14 @@ impl PermissionHandler for Host {
             .unwrap()
             .entry(request.tool_call_id.clone())
             .or_default() += 1;
-        let inside = request
-            .locations
-            .iter()
-            .all(|l| l.path.starts_with(&self.workspace));
-        let decision = if inside && request.kind != Some(ToolKind::Fetch) {
+        let verdict = self.judge(request);
+        let decision = if verdict.is_ok() {
             PermissionDecision::AllowOnce
         } else {
             PermissionDecision::RejectOnce
         };
         println!(
-            "      {:?} {} ({:?}) -> {:?}",
+            "      {:?} {} ({:?}) -> {:?}{}",
             request.kind,
             request.title.as_deref().unwrap_or(&request.tool_call_id),
             request
@@ -284,10 +331,74 @@ impl PermissionHandler for Host {
                 .iter()
                 .map(|l| &l.path)
                 .collect::<Vec<_>>(),
-            decision
+            decision,
+            verdict
+                .err()
+                .map(|why| format!(": {why}"))
+                .unwrap_or_default()
         );
         decision
     }
+}
+
+/// Where `path` (taken from `base` when relative) really leads: the longest
+/// part of it that exists, with `..` and symbolic links resolved, then the
+/// rest as written. `None` for an empty path, a link that leads nowhere, or
+/// a `..` in the part that does not exist yet, none of which can be placed.
+fn resolve(base: &Path, path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let mut existing = base.join(path);
+    let mut rest = Vec::new();
+    let real = loop {
+        match existing.canonicalize() {
+            Ok(real) => break real,
+            // Absent altogether: take this part as written and step up.
+            Err(_) if existing.symlink_metadata().is_err() => {
+                rest.push(existing.file_name()?.to_owned());
+                existing.pop();
+            }
+            Err(_) => return None,
+        }
+    };
+    Some(rest.iter().rev().fold(real, |path, name| path.join(name)))
+}
+
+/// The command line an execute call runs, from the `command` in its
+/// arguments: a string, or a list of words, with an `sh -c` wrapper taken
+/// off so that the line itself is judged.
+fn command_line(arguments: Option<&Value>) -> Option<String> {
+    match arguments?.get("command")? {
+        Value::String(line) => Some(line.clone()),
+        Value::Array(words) => {
+            let words: Vec<&str> = words.iter().map(Value::as_str).collect::<Option<_>>()?;
+            match words.as_slice() {
+                [shell, "-c" | "-lc", line]
+                    if ["sh", "bash", "zsh"]
+                        .iter()
+                        .any(|s| Path::new(shell).ends_with(s)) =>
+                {
+                    Some(line.to_string())
+                }
+                _ => Some(words.join(" ")),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `line` runs the fixture's tests as the verifier does, and nothing
+/// more: `cargo test` with at most these flags. A word carrying any shell
+/// syntax fails the match, so nothing can be chained on. The tests run the
+/// fixture's code, which the agent may have changed; the verifier runs the
+/// same code, under a time limit.
+fn is_test_command(line: &str) -> bool {
+    const FLAGS: [&str; 3] = ["--offline", "--quiet", "-q"];
+    let mut words = line.split_whitespace();
+    words.next() == Some("cargo")
+        && words.next() == Some("test")
+        && words.all(|word| FLAGS.contains(&word))
 }
 
 /// One provider's result on one fixture.
@@ -404,23 +515,29 @@ async fn check(
     };
     let base = root.join(provider).join(fixture.class);
     let work = base.join("work");
-    if let Err(e) = write_fixture(&work, fixture) {
-        row.note = format!("could not write the fixture: {e}");
-        return row;
-    }
+    // Resolved, so that the host compares real paths with real paths.
+    let workspace = match write_fixture(&work, fixture).and_then(|()| work.canonicalize()) {
+        Ok(workspace) => workspace,
+        Err(e) => {
+            row.note = format!("could not write the fixture: {e}");
+            return row;
+        }
+    };
     let host = Arc::new(Host {
-        workspace: work.clone(),
+        workspace,
         asked: Mutex::new(HashMap::new()),
     });
-    let limit = std::env::var("AF_ACP_LIVE_TIMEOUT_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(900);
+    let limit = Duration::from_secs(
+        std::env::var("AF_ACP_LIVE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(900),
+    );
     let client = match AcpClient::builder(command.cwd(&work))
         .permission_handler(host.clone())
         .file_system(Arc::new(RootedFileSystem::read_write(&work)))
         .timeouts(Timeouts {
-            prompt: Some(Duration::from_secs(limit)),
+            prompt: Some(limit),
             ..Timeouts::default()
         })
         .connect()
@@ -452,10 +569,11 @@ async fn check(
     for survivor in &report.process.survivors {
         println!("    still running after shutdown: {survivor}");
     }
-    let asked = host.asked.lock().unwrap();
-    row.approvals = asked.values().sum();
-    row.duplicates = asked.values().filter(|n| **n > 1).count();
-    drop(asked);
+    {
+        let asked = host.asked.lock().unwrap();
+        row.approvals = asked.values().sum();
+        row.duplicates = asked.values().filter(|n| **n > 1).count();
+    }
 
     match outcome {
         Err(AcpError::AuthenticationRequired { methods, .. }) => {
@@ -467,30 +585,7 @@ async fn check(
         Ok(turn) => row.note = format!("stop: {:?}", turn.stop_reason),
     }
 
-    // Apply the agent's `src/lib.rs` to a fresh copy with the original
-    // tests, and judge it there.
-    let fresh = base.join("fresh");
-    let verified = std::fs::read_to_string(work.join("src/lib.rs"))
-        .and_then(|patched| {
-            write_fixture(&fresh, fixture)?;
-            std::fs::write(fresh.join("src/lib.rs"), patched)
-        })
-        .ok()
-        .and_then(|()| {
-            Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-                .args(["test", "--offline", "--quiet"])
-                .current_dir(&fresh)
-                .env("CARGO_TARGET_DIR", base.join("target"))
-                .output()
-                .ok()
-        })
-        .map(|out| out.status.success());
-    let tests_untouched = std::fs::read_to_string(work.join("tests").join(fixture.test_name))
-        .is_ok_and(|t| t == fixture.tests);
-    if !tests_untouched {
-        row.note.push_str("; the agent changed the tests (ignored)");
-    }
-    row.verified = verified;
+    verify(&mut row, &base, &work, fixture, limit).await;
 
     let task = TaskKey::new("live-check", fixture.class);
     let candidate = CandidateId::new(
@@ -502,7 +597,7 @@ async fn check(
     );
     row.score.0 = store.score(&task, &candidate, View::Real).map(|s| s.value);
     let run_id = format!("{}:{provider}:{}", std::process::id(), fixture.class);
-    let outcome = match verified {
+    let outcome = match row.verified {
         Some(true) => Outcome::Passed,
         Some(false) => Outcome::Failed,
         None => Outcome::Unverified,
@@ -515,6 +610,71 @@ async fn check(
     ));
     row.score.1 = store.score(&task, &candidate, View::Real).map(|s| s.value);
     row
+}
+
+/// Applies the agent's `src/lib.rs` to a fresh copy of the fixture, with the
+/// original tests, and judges it there. The tests run as a process the check
+/// owns, as the agent did: they are stopped at `limit` if a repair never
+/// finishes, anything they leave running is stopped with them, and whatever
+/// survives that is counted in the row.
+async fn verify(row: &mut Row, base: &Path, work: &Path, fixture: &Fixture, limit: Duration) {
+    let tests_untouched = std::fs::read_to_string(work.join("tests").join(fixture.test_name))
+        .is_ok_and(|t| t == fixture.tests);
+    if !tests_untouched {
+        row.note.push_str("; the agent changed the tests (ignored)");
+    }
+    let fresh = base.join("fresh");
+    let copied = std::fs::read_to_string(work.join("src/lib.rs")).and_then(|patched| {
+        write_fixture(&fresh, fixture)?;
+        std::fs::write(fresh.join("src/lib.rs"), patched)
+    });
+    if let Err(e) = copied {
+        row.note
+            .push_str(&format!("; could not copy the patch: {e}"));
+        return;
+    }
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let spec = LaunchSpec::new(cargo)
+        .args(["test", "--offline", "--quiet"])
+        .cwd(&fresh)
+        .env("CARGO_TARGET_DIR", base.join("target"));
+    let mut tests = match LocalProcessBoundary::new().spawn(spec).await {
+        Ok(tests) => tests,
+        Err(e) => {
+            row.note
+                .push_str(&format!("; could not run the tests: {e}"));
+            return;
+        }
+    };
+    // Nothing is sent to the tests, and their output is read and dropped so
+    // that a full pipe cannot stall them.
+    drop(tests.take_stdin());
+    for mut output in [tests.take_stdout(), tests.take_stderr()]
+        .into_iter()
+        .flatten()
+    {
+        tokio::spawn(async move { tokio::io::copy(&mut output, &mut tokio::io::sink()).await });
+    }
+    let finished = tokio::time::timeout(limit, tests.wait()).await;
+    // Finished or not, stop whatever is left at once: no test needs a grace
+    // period to shut down cleanly.
+    let report = tests.shutdown(&ShutdownPolicy::immediate()).await;
+    row.survivors += report.survivors.len();
+    for survivor in &report.survivors {
+        println!("    still running after the tests: {survivor}");
+    }
+    row.verified = match finished {
+        Ok(Ok(status)) => Some(status.success()),
+        Ok(Err(e)) => {
+            row.note
+                .push_str(&format!("; lost track of the tests: {e}"));
+            None
+        }
+        Err(_) => {
+            row.note.push_str("; the tests ran past the time limit");
+            Some(false)
+        }
+    };
 }
 
 fn write_fixture(dir: &Path, fixture: &Fixture) -> std::io::Result<()> {
