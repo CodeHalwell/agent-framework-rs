@@ -1325,6 +1325,89 @@ async fn a_reused_approval_id_drops_the_call_the_loop_declared_beside_it() {
     );
 }
 
+/// The tool loop's paused turn for `get_secret`, after the user's question:
+/// the transcript a caller answers, and the request it answers.
+async fn paused_secret_turn(
+    client: &FunctionInvokingChatClient<MockClient>,
+    options: &ChatOptions,
+) -> (Vec<Message>, FunctionApprovalRequestContent) {
+    let paused = client
+        .get_response(vec![Message::user("what is the secret?")], options.clone())
+        .await
+        .unwrap();
+    let request = paused.user_input_requests()[0].clone();
+    let mut conversation = vec![Message::user("what is the secret?")];
+    conversation.extend(paused.messages);
+    (conversation, request)
+}
+
+#[tokio::test]
+async fn repeated_answers_do_not_reach_the_provider() {
+    // A client sends its answer twice, before the call's result or before
+    // the approval is asked again under the same id. Every copy settles with
+    // the answer it repeats, so none reaches the provider, even on the fast
+    // path that normalises the history only once.
+    let counter = Arc::new(Mutex::new(0));
+    let looping = FunctionInvokingChatClient::new(MockClient::new(vec![secret_call()]));
+    let options = ChatOptions::new().with_tool(approval_tool(counter.clone()));
+    let (paused, request) = paused_secret_turn(&looping, &options).await;
+    let answer = || {
+        Message::with_contents(
+            Role::user(),
+            vec![Content::FunctionApprovalResponse(
+                request.create_response(true),
+            )],
+        )
+    };
+    let mut before_result = paused.clone();
+    before_result.extend([
+        answer(),
+        answer(),
+        Message::with_contents(
+            Role::tool(),
+            vec![Content::FunctionResult(FunctionResultContent::new(
+                "call_1",
+                Some(json!("42")),
+            ))],
+        ),
+    ]);
+    let mut before_reuse = paused;
+    before_reuse.extend([
+        answer(),
+        answer(),
+        Message::with_contents(
+            Role::assistant(),
+            vec![Content::FunctionApprovalRequest(request.clone())],
+        ),
+    ]);
+    for (history, expected) in [(before_result, (1, 1)), (before_reuse, (0, 0))] {
+        let inner = MockClient::new(vec![ChatResponse::from_text("ok")]);
+        let seen = inner.seen.clone();
+        FunctionInvokingChatClient::new(inner)
+            .get_response(history, ChatOptions::new())
+            .await
+            .unwrap();
+        let sent = seen.lock().unwrap().last().cloned().unwrap();
+        let contents: Vec<&Content> = sent.iter().flat_map(|m| m.contents.iter()).collect();
+        assert!(
+            !contents
+                .iter()
+                .any(|c| matches!(c, Content::FunctionApprovalResponse(_))),
+            "a repeated answer reached the provider: {sent:?}"
+        );
+        let calls = contents
+            .iter()
+            .filter(|c| matches!(c, Content::FunctionCall(_)))
+            .count();
+        let results = contents
+            .iter()
+            .filter(|c| matches!(c, Content::FunctionResult(_)))
+            .count();
+        assert_eq!((calls, results), expected, "{sent:?}");
+    }
+    assert_eq!(*counter.lock().unwrap(), 0);
+}
+
 #[tokio::test]
 async fn a_completed_hosted_mcp_approval_is_not_replayed_locally() {
     // #43: a hosted MCP approval whose call already ran on the service must
