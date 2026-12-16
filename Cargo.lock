@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agent-framework"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-a2a",
  "agent-framework-acp",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-a2a"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-acp"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "agent-framework-sandbox",
@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-anthropic"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-azure",
  "agent-framework-bedrock",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-azure"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "agent-framework-openai",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-azure-ai-search"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-azure",
  "agent-framework-core",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-azure-documentdb"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "agent-framework-mongodb",
@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-bedrock"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-claude"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-code"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-cohere"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-azure",
  "agent-framework-core",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-copilotstudio"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-core"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-cosmos"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-azure",
  "agent-framework-core",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-declarative"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-duckdb"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-foundry"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-azure",
  "agent-framework-core",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-foundry-hosting"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-azure",
  "agent-framework-core",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-foundry-local"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "agent-framework-openai",
@@ -401,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-gemini"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-github-copilot"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "agent-framework-openai",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-hosting"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-hosting-mcp"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "agent-framework-mcp",
@@ -480,7 +480,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-learning"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "agent-framework-router",
@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-mcp"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
@@ -517,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-mem0"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-mistral"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "agent-framework-openai",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-mongodb"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
@@ -565,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-ollama"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "agent-framework-openai",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-openai"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-postgres"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
@@ -617,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-purview"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-qdrant"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-redis"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-router"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "fd-lock",
  "serde",
@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-sandbox"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "async-trait",
  "libc",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-sql-server"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "agent-framework-tools"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "agent-framework-core",
  "async-trait",
