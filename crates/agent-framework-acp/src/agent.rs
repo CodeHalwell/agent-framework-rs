@@ -373,6 +373,7 @@ fn shutdown_record(report: &ClientShutdownReport) -> Value {
         "signalled": pids(&report.process.signalled),
         "killed": pids(&report.process.killed),
         "survivors": pids(&report.process.survivors),
+        "verified": report.process.verified,
     })
 }
 

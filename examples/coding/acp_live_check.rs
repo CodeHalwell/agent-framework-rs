@@ -25,8 +25,9 @@
 //!
 //! The check fails (exit 1) if any agent's call reaches the host for
 //! approval twice, or any process an agent or the verifying test run
-//! started is still running after it was shut down. Agents that are signed
-//! out are reported and skipped.
+//! started is still running after it was shut down. Where the platform
+//! cannot look for such processes, it says so rather than report none.
+//! Agents that are signed out are reported and skipped.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -411,7 +412,11 @@ struct Row {
     duplicates: usize,
     verified: Option<bool>,
     score: (Option<f64>, Option<f64>),
+    /// Processes still running after the agent and the tests were shut
+    /// down.
     survivors: usize,
+    /// Whether every shutdown could look for survivors at all.
+    survivors_checked: bool,
     note: String,
 }
 
@@ -461,8 +466,10 @@ async fn run() -> i32 {
 
     println!("\nprovider | task | selected | reported | approvals (duplicates) | verified | score | survivors | note");
     let mut failed = false;
+    let mut unchecked = false;
     for r in &rows {
         failed |= r.duplicates > 0 || r.survivors > 0;
+        unchecked |= !r.survivors_checked;
         println!(
             "{} | {} | {} | {} | {} ({}) | {} | {} -> {} | {} | {}",
             r.provider,
@@ -474,7 +481,11 @@ async fn run() -> i32 {
             r.verified.map_or("unverified".into(), |v| v.to_string()),
             fmt_score(r.score.0),
             fmt_score(r.score.1),
-            r.survivors,
+            match (r.survivors, r.survivors_checked) {
+                (0, false) => "unchecked".to_string(),
+                (n, false) => format!("{n}+ (not all checked)"),
+                (n, true) => n.to_string(),
+            },
             r.note
         );
     }
@@ -482,6 +493,11 @@ async fn run() -> i32 {
     if failed {
         println!("FAILED: duplicate approval prompts or leaked processes (see above).");
         1
+    } else if unchecked {
+        println!(
+            "No duplicate approval prompts; leaked processes could not be checked on this platform."
+        );
+        0
     } else {
         println!("No duplicate approval prompts; no leaked processes.");
         0
@@ -511,6 +527,7 @@ async fn check(
         verified: None,
         score: (None, None),
         survivors: 0,
+        survivors_checked: true,
         note: String::new(),
     };
     let base = root.join(provider).join(fixture.class);
@@ -565,7 +582,8 @@ async fn check(
         Err(e) => Err(e),
     };
     let report = client.shutdown().await;
-    row.survivors = report.process.survivors.len();
+    row.survivors += report.process.survivors.len();
+    row.survivors_checked &= report.process.verified;
     for survivor in &report.process.survivors {
         println!("    still running after shutdown: {survivor}");
     }
@@ -660,6 +678,7 @@ async fn verify(row: &mut Row, base: &Path, work: &Path, fixture: &Fixture, limi
     // period to shut down cleanly.
     let report = tests.shutdown(&ShutdownPolicy::immediate()).await;
     row.survivors += report.survivors.len();
+    row.survivors_checked &= report.verified;
     for survivor in &report.survivors {
         println!("    still running after the tests: {survivor}");
     }

@@ -144,7 +144,8 @@ pub struct ClientShutdownReport {
 }
 
 impl ClientShutdownReport {
-    /// True when no owned process was left running.
+    /// True when the boundary verified that no owned process was left
+    /// running (see [`ShutdownReport::is_clean`]).
     pub fn is_clean(&self) -> bool {
         self.process.is_clean()
     }

@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use crate::boundary::ProcessIdentity;
 
@@ -57,6 +58,12 @@ pub(crate) fn stat(pid: u32) -> Option<Stat> {
     parse_stat(pid, &raw)
 }
 
+/// Whether `/proc` can be read at all. Without it nothing owned can be
+/// found, so an empty scan proves nothing.
+pub(crate) fn available() -> bool {
+    stat(std::process::id()).is_some()
+}
+
 fn pids() -> Vec<u32> {
     let Ok(entries) = fs::read_dir("/proc") else {
         return Vec::new();
@@ -90,16 +97,25 @@ pub(crate) fn is_live(identity: &ProcessIdentity) -> Option<bool> {
 /// A process is owned when it is the root (matched by identity, not just
 /// PID), carries the owner marker in its environment, or descends from an
 /// owned process. Members of the root's process group are owned too, but
-/// only while some other evidence shows the group is still this one: a
-/// group id cannot be reused while any member lives.
+/// only while some evidence shows the group is still this one. The root is
+/// such evidence until it is reaped, even as a zombie: until then its PID,
+/// and with it the group's id, cannot pass to another process. So is any
+/// other owned member: a group id cannot be reused while a member lives.
 pub(crate) fn owned(root: Option<&ProcessIdentity>, marker: &[u8]) -> Vec<ProcessIdentity> {
     let me = std::process::id();
-    let stats: Vec<Stat> = pids()
+    let all: Vec<Stat> = pids()
         .into_iter()
         .filter(|pid| *pid != me)
         .filter_map(stat)
-        .filter(|s| !s.is_dead())
         .collect();
+    let root_unreaped = root.is_some_and(|root| {
+        all.iter().any(|s| {
+            s.pid == root.pid
+                && Some(s.start_time) == root.start_time
+                && !matches!(s.state, 'X' | 'x')
+        })
+    });
+    let stats: Vec<Stat> = all.into_iter().filter(|s| !s.is_dead()).collect();
     let mut owned: HashSet<u32> = HashSet::new();
     if let Some(root) = root {
         if stats
@@ -128,9 +144,10 @@ pub(crate) fn owned(root: Option<&ProcessIdentity>, marker: &[u8]) -> Vec<Proces
     close_over_children(&mut owned);
     if let Some(root) = root {
         let group = root.pid as i32;
-        if stats
-            .iter()
-            .any(|s| s.pgrp == group && owned.contains(&s.pid))
+        if root_unreaped
+            || stats
+                .iter()
+                .any(|s| s.pgrp == group && owned.contains(&s.pid))
         {
             for s in &stats {
                 if s.pgrp == group {
@@ -156,6 +173,22 @@ pub(crate) enum Signalled {
     Gone,
     /// The PID now belongs to a different process; nothing was sent.
     Reused,
+    /// No pidfd could be opened (a kernel before 5.3, or a seccomp filter
+    /// that denies it), so the signal could not be bound to the process;
+    /// nothing was sent.
+    Unbound,
+}
+
+/// Open a pidfd for `pid`.
+pub(crate) fn pidfd(pid: u32) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open takes a pid and a flags word and returns a new file
+    // descriptor or -1; it touches no memory of ours.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was opened just now and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
 /// Send `signal` to `identity`, and only to it.
@@ -163,42 +196,34 @@ pub(crate) enum Signalled {
 /// A pidfd is opened first and the start time checked afterwards: if the
 /// PID was reused before the pidfd opened, the check fails and nothing is
 /// sent; if the process dies after it opened, the pidfd still names the
-/// dead process and the signal goes nowhere. On kernels without pidfds
-/// (before 5.3) the check is followed by `kill(2)`, which leaves only the
-/// window between the two.
+/// dead process and the signal goes nowhere. Without a pidfd nothing is
+/// sent at all, since a signal sent by PID after the check could reach a
+/// process that took the PID in between.
 pub(crate) fn signal(identity: &ProcessIdentity, signal: libc::c_int) -> Signalled {
-    let pid = identity.pid as libc::pid_t;
-    // SAFETY: pidfd_open takes a pid and a flags word and returns a new file
-    // descriptor or -1; it touches no memory of ours.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as libc::c_int;
-    if fd < 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            return Signalled::Gone;
-        }
-        return match is_live(identity) {
-            None => Signalled::Gone,
-            Some(false) => Signalled::Reused,
-            Some(true) => {
-                // SAFETY: kill takes a pid and a signal number.
-                if unsafe { libc::kill(pid, signal) } == 0 {
-                    Signalled::Sent
-                } else {
-                    Signalled::Gone
-                }
-            }
-        };
-    }
-    let outcome = match is_live(identity) {
-        None => Signalled::Gone,
-        Some(false) => Signalled::Reused,
-        Some(true) => {
-            // SAFETY: `fd` is a pidfd this function opened; a null siginfo
-            // means "as if sent by kill(2)", and flags must be zero.
+    signal_through(identity, signal, pidfd)
+}
+
+fn signal_through(
+    identity: &ProcessIdentity,
+    signal: libc::c_int,
+    open: fn(u32) -> io::Result<OwnedFd>,
+) -> Signalled {
+    let fd = match open(identity.pid) {
+        Ok(fd) => Some(fd),
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Signalled::Gone,
+        Err(_) => None,
+    };
+    match (is_live(identity), fd) {
+        (None, _) => Signalled::Gone,
+        (Some(false), _) => Signalled::Reused,
+        (Some(true), None) => Signalled::Unbound,
+        (Some(true), Some(fd)) => {
+            // SAFETY: `fd` is an open pidfd; a null siginfo means "as if
+            // sent by kill(2)", and flags must be zero.
             let sent = unsafe {
                 libc::syscall(
                     libc::SYS_pidfd_send_signal,
-                    fd,
+                    fd.as_raw_fd(),
                     signal,
                     std::ptr::null::<libc::siginfo_t>(),
                     0,
@@ -210,10 +235,7 @@ pub(crate) fn signal(identity: &ProcessIdentity, signal: libc::c_int) -> Signall
                 Signalled::Gone
             }
         }
-    };
-    // SAFETY: `fd` is open and owned here; it is closed exactly once.
-    unsafe { libc::close(fd) };
-    outcome
+    }
 }
 
 #[cfg(test)]
@@ -248,6 +270,24 @@ mod tests {
         assert_eq!(signal(&real, libc::SIGKILL), Signalled::Sent);
         worker.wait().unwrap();
         assert_eq!(signal(&real, libc::SIGKILL), Signalled::Gone);
+    }
+
+    #[test]
+    fn nothing_is_sent_by_pid_when_no_pidfd_can_be_opened() {
+        let mut worker = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .unwrap();
+        let id = stat(worker.id()).unwrap().identity();
+        let denied = |_| Err(io::Error::from_raw_os_error(libc::ENOSYS));
+        assert_eq!(
+            signal_through(&id, libc::SIGKILL, denied),
+            Signalled::Unbound
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(is_live(&id), Some(true), "nothing was sent");
+        worker.kill().unwrap();
+        worker.wait().unwrap();
     }
 
     #[test]

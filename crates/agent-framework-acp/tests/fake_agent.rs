@@ -517,7 +517,10 @@ async fn dropping_every_handle_stops_an_agent_that_never_answers() {
     drop(session);
     drop(client);
     let stopped = tokio::time::timeout(Duration::from_secs(10), async {
-        while processes.iter().any(agent_framework_sandbox::is_alive) {
+        while processes
+            .iter()
+            .any(|p| agent_framework_sandbox::is_alive(p) != Some(false))
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -680,7 +683,11 @@ async fn a_shutdown_the_caller_stops_waiting_for_still_finishes() {
     assert!(first.is_clean(), "{first:?}");
     assert!(client.owned_processes().await.is_empty());
     for process in &agent {
-        assert!(!agent_framework_sandbox::is_alive(process), "{process:?}");
+        assert_eq!(
+            agent_framework_sandbox::is_alive(process),
+            Some(false),
+            "{process:?}"
+        );
     }
 }
 
@@ -1137,7 +1144,7 @@ async fn helpers_outliving_an_acknowledged_close_are_stopped_and_nothing_else_is
     }
     async fn gone(id: &ProcessIdentity) -> bool {
         for _ in 0..200 {
-            if !agent_framework_sandbox::is_alive(id) {
+            if agent_framework_sandbox::is_alive(id) == Some(false) {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1185,18 +1192,20 @@ async fn helpers_outliving_an_acknowledged_close_are_stopped_and_nothing_else_is
     );
     assert!(report.is_clean(), "{report:?}");
     assert!(gone(&first_helper).await);
-    assert!(
+    assert_eq!(
         agent_framework_sandbox::is_alive(&second_helper),
+        Some(true),
         "another session's helper"
     );
-    assert!(
+    assert_eq!(
         agent_framework_sandbox::is_alive(&unrelated_id),
+        Some(true),
         "an unrelated worker"
     );
 
     assert!(second.shutdown().await.is_clean());
     assert!(gone(&second_helper).await);
-    assert!(agent_framework_sandbox::is_alive(&unrelated_id));
+    assert_eq!(agent_framework_sandbox::is_alive(&unrelated_id), Some(true));
     unrelated.kill().unwrap();
     unrelated.wait().unwrap();
 }

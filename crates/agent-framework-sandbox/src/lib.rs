@@ -54,23 +54,27 @@ pub use local::{LocalProcessBoundary, OWNER_ENV};
 /// Checks a recorded identity against the live process table, for hosts
 /// that keep identities across a shutdown (to show nothing survived).
 ///
-/// Returns `true` only when a process with that PID is running and started
-/// when the identity says, so a PID reused by an unrelated process reads as
-/// not alive. On platforms without a start time, falls back to whether the
-/// PID exists.
-pub fn is_alive(identity: &ProcessIdentity) -> bool {
+/// `Some(true)` when a process with that PID is running and started when
+/// the identity says, so a PID reused by an unrelated process reads as not
+/// alive; `Some(false)` when it is not running. On Unix systems other than
+/// Linux there is no start time to compare, so any running process with
+/// that PID counts. `None` where the platform gives no way to tell
+/// (Windows), rather than a guess either way.
+pub fn is_alive(identity: &ProcessIdentity) -> Option<bool> {
     #[cfg(target_os = "linux")]
     {
-        procfs::is_live(identity) == Some(true)
+        Some(procfs::is_live(identity) == Some(true))
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         // SAFETY: kill with signal 0 only checks that the process exists.
-        unsafe { libc::kill(identity.pid as libc::pid_t, 0) == 0 }
+        let found = unsafe { libc::kill(identity.pid as libc::pid_t, 0) } == 0;
+        // EPERM means it exists but belongs to another user.
+        Some(found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
     }
     #[cfg(not(unix))]
     {
         let _ = identity;
-        false
+        None
     }
 }

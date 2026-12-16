@@ -167,14 +167,22 @@ pub struct ShutdownReport {
     /// The subset of those that ignored it and had to be killed.
     pub killed: Vec<ProcessIdentity>,
     /// Owned processes still alive after the forced signal. Empty unless
-    /// something outside this boundary's reach intervened.
+    /// something outside this boundary's reach intervened. Complete only
+    /// when [`verified`](Self::verified) is set.
     pub survivors: Vec<ProcessIdentity>,
+    /// Whether the boundary could look for what it owns after stopping it,
+    /// so that `survivors` is the whole list. Where it cannot enumerate
+    /// what it owns (the local boundary off Linux), this is false and an
+    /// empty `survivors` shows nothing.
+    pub verified: bool,
 }
 
 impl ShutdownReport {
-    /// True when nothing owned is left running.
+    /// True when the boundary verified that nothing owned is left running.
+    /// False when something survived, and when the boundary could not tell
+    /// (see [`verified`](Self::verified)).
     pub fn is_clean(&self) -> bool {
-        self.survivors.is_empty()
+        self.verified && self.survivors.is_empty()
     }
 
     /// True when the root process or a helper had to be signalled.
@@ -298,7 +306,8 @@ impl OwnedProcess {
 
     /// Close standard input if it is still held here, then stop everything
     /// owned (see [`ProcessControl::shutdown`]). Idempotent: a second call
-    /// returns an empty report.
+    /// returns an empty report, which verified nothing and so is not
+    /// [clean](ShutdownReport::is_clean).
     pub async fn shutdown(&mut self, policy: &ShutdownPolicy) -> ShutdownReport {
         if self.finished {
             return ShutdownReport::default();
@@ -329,4 +338,21 @@ impl Drop for OwnedProcess {
 pub trait ExecutionBoundary: Send + Sync + fmt::Debug {
     /// Start `spec`, with piped standard streams.
     async fn spawn(&self, spec: LaunchSpec) -> io::Result<OwnedProcess>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shutdown_that_could_not_look_for_survivors_is_not_clean() {
+        let unverified = ShutdownReport::default();
+        assert!(unverified.survivors.is_empty());
+        assert!(!unverified.is_clean());
+        let verified = ShutdownReport {
+            verified: true,
+            ..ShutdownReport::default()
+        };
+        assert!(verified.is_clean());
+    }
 }
