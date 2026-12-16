@@ -1281,6 +1281,51 @@ async fn a_reused_approval_id_without_a_result_leaves_no_unanswered_call() {
 }
 
 #[tokio::test]
+async fn a_reused_approval_id_drops_the_call_the_loop_declared_beside_it() {
+    // #40, in the shape the tool loop emits: the call and its approval
+    // request share a message, so superseding the request must take the
+    // call with it.
+    let counter = Arc::new(Mutex::new(0));
+    let tool = approval_tool(counter.clone());
+    let client = MockClient::new(vec![secret_call(), ChatResponse::from_text("ok")]);
+    let seen = client.seen.clone();
+    let client = FunctionInvokingChatClient::new(client);
+    let options = ChatOptions::new().with_tool(tool);
+
+    let paused = client
+        .get_response(vec![Message::user("what is the secret?")], options.clone())
+        .await
+        .unwrap();
+    assert_eq!(paused.function_calls().len(), 1);
+    let request = paused.user_input_requests()[0].clone();
+    let mut conversation = vec![Message::user("what is the secret?")];
+    conversation.extend(paused.messages.clone());
+    conversation.push(Message::with_contents(
+        Role::user(),
+        vec![Content::FunctionApprovalResponse(
+            request.create_response(true),
+        )],
+    ));
+    conversation.push(Message::with_contents(
+        Role::assistant(),
+        vec![Content::FunctionApprovalRequest(request)],
+    ));
+    conversation.push(Message::user("never mind"));
+    client.get_response(conversation, options).await.unwrap();
+    assert_eq!(*counter.lock().unwrap(), 0);
+    let sent = seen.lock().unwrap().last().cloned().unwrap();
+    let calls = sent
+        .iter()
+        .flat_map(|m| m.contents.iter())
+        .filter(|c| matches!(c, Content::FunctionCall(_)))
+        .count();
+    assert_eq!(
+        calls, 0,
+        "an unanswered call reached the provider: {sent:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_completed_hosted_mcp_approval_is_not_replayed_locally() {
     // #43: a hosted MCP approval whose call already ran on the service must
     // not run a local tool of the same name on a later turn.
