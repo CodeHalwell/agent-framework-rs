@@ -268,6 +268,23 @@ impl Drop for Waiter {
     }
 }
 
+impl Ledger {
+    /// Record a status the agent gave for `call`, and say whether the call
+    /// has finished. A finished call stays finished, whatever arrives later.
+    fn note_status(&mut self, call: &str, status: Option<ToolCallStatus>) -> bool {
+        match status {
+            Some(status) => {
+                let entry = self.status.entry(call.to_string()).or_insert(status);
+                if !entry.is_terminal() {
+                    *entry = status;
+                }
+                entry.is_terminal()
+            }
+            None => self.status.get(call).is_some_and(|s| s.is_terminal()),
+        }
+    }
+}
+
 struct SessionLedger {
     ledger: StdMutex<Ledger>,
     /// Bumped on cancellation; pending decisions watch it.
@@ -315,23 +332,7 @@ impl PermissionBroker {
         };
         let session = self.session(session_id);
         let mut ledger = lock(&session.ledger);
-        let finished = match fields.status {
-            Some(status) => {
-                let entry = ledger
-                    .status
-                    .entry(fields.tool_call_id.clone())
-                    .or_insert(status);
-                // A finished call stays finished, whatever arrives later.
-                if !entry.is_terminal() {
-                    *entry = status;
-                }
-                entry.is_terminal()
-            }
-            None => ledger
-                .status
-                .get(&fields.tool_call_id)
-                .is_some_and(|s| s.is_terminal()),
-        };
+        let finished = ledger.note_status(&fields.tool_call_id, fields.status);
         if finished {
             // No permission is asked for a finished call.
             ledger.known.remove(&fields.tool_call_id);
@@ -373,6 +374,10 @@ impl PermissionBroker {
         };
         let session = self.session(&session_id);
         let mut ledger = lock(&session.ledger);
+        // A request may itself say the call has finished.
+        if ledger.note_status(&update.tool_call_id, update.status) {
+            ledger.known.remove(&update.tool_call_id);
+        }
         // The request may carry only the call's id and what changed: the
         // host sees it over what the agent reported of the call before.
         let mut fields = ledger
@@ -646,6 +651,22 @@ mod tests {
         assert_eq!(selected(&reply), Some("no"));
         assert_eq!(handler.0.load(Ordering::SeqCst), 0);
         assert_eq!(broker.log("s")[0].source, DecisionSource::Finished);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_says_its_call_finished_is_refused_without_asking() {
+        let handler = Arc::new(Counting(AtomicUsize::new(0), PermissionDecision::AllowOnce));
+        let broker = PermissionBroker::new(handler.clone());
+        let mut finished = request("c1");
+        finished["toolCall"]["status"] = json!("completed");
+        let reply = broker.request(finished).await.unwrap();
+        assert_eq!(selected(&reply), Some("no"));
+        assert_eq!(handler.0.load(Ordering::SeqCst), 0);
+        assert_eq!(broker.log("s")[0].source, DecisionSource::Finished);
+        // And it stays finished for any later request.
+        let again = broker.request(request("c1")).await.unwrap();
+        assert_eq!(selected(&again), Some("no"));
+        assert_eq!(handler.0.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
