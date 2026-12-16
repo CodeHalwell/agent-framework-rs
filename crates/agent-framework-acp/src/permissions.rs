@@ -374,18 +374,22 @@ impl PermissionBroker {
         };
         let session = self.session(&session_id);
         let mut ledger = lock(&session.ledger);
-        // A request may itself say the call has finished.
-        if ledger.note_status(&update.tool_call_id, update.status) {
-            ledger.known.remove(&update.tool_call_id);
-        }
         // The request may carry only the call's id and what changed: the
-        // host sees it over what the agent reported of the call before.
-        let mut fields = ledger
-            .known
-            .get(&update.tool_call_id)
-            .cloned()
-            .unwrap_or_default();
-        fold(&mut fields, &update);
+        // host sees it over what the agent reported of the call before, and
+        // what it changes is kept for the call's later requests. A request
+        // may also say the call has finished.
+        let fields = if ledger.note_status(&update.tool_call_id, update.status) {
+            let mut fields = ledger
+                .known
+                .remove(&update.tool_call_id)
+                .unwrap_or_default();
+            fold(&mut fields, &update);
+            fields
+        } else {
+            let known = ledger.known.entry(update.tool_call_id.clone()).or_default();
+            fold(known, &update);
+            known.clone()
+        };
         let parsed = PermissionRequest {
             session_id,
             tool_name: fields.tool_name(),
@@ -747,6 +751,29 @@ mod tests {
             ),
         );
         assert!(known(&broker).is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_a_request_changes_is_kept_for_the_calls_later_requests() {
+        let handler = Arc::new(OnlyA(AtomicUsize::new(0)));
+        let broker = PermissionBroker::new(handler.clone());
+        broker.observe(
+            "s",
+            &SessionUpdate::from_value(json!({
+                "sessionUpdate": "tool_call", "toolCallId": "c1", "title": "Edit",
+                "kind": "edit", "status": "pending", "rawInput": {"path": "a"},
+            })),
+        );
+        // The request points the call elsewhere, and is refused.
+        let moved = broker.request(request_for("c1", "b")).await.unwrap();
+        assert_eq!(selected(&moved), Some("no"));
+        // A bare repeat is the moved call, not the one first announced.
+        let bare =
+            json!({"sessionId": "s", "toolCall": {"toolCallId": "c1"}, "options": options()});
+        let again = broker.request(bare).await.unwrap();
+        assert_eq!(selected(&again), Some("no"));
+        let last = broker.log("s").pop().unwrap();
+        assert_eq!(last.source, DecisionSource::Repeated);
     }
 
     #[tokio::test]
