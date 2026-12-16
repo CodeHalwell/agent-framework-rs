@@ -14,12 +14,13 @@ use agent_framework_sandbox::{
 use futures::future::{BoxFuture, FutureExt, Shared};
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::time::Instant;
 
 use crate::error::{AcpError, Result, RpcError};
 use crate::fs::FileSystemAccess;
 use crate::permissions::{PermissionBroker, PermissionHandler, RejectAll};
-use crate::rpc::{Dispatcher, RpcConnection};
+use crate::rpc::{Dispatcher, PendingResponse, RpcConnection};
 use crate::schema::{
     error_codes, object, AgentCapabilities, AuthMethod, ClientCapabilities, FileSystemCapability,
     Implementation, InitializeResponse, SessionSetup, SessionUpdate, PROTOCOL_VERSION,
@@ -107,7 +108,8 @@ pub struct Timeouts {
     /// A whole prompt turn. `None` waits as long as the agent works.
     pub prompt: Option<Duration>,
     /// After a turn times out and is cancelled, how long the agent gets to
-    /// acknowledge before the turn fails.
+    /// acknowledge before the turn fails. Also how long sending a
+    /// cancellation may take.
     pub cancel_grace: Duration,
     /// After the agent's input is closed, how long its last events get to
     /// arrive.
@@ -414,6 +416,8 @@ impl AcpClient {
     pub async fn new_session(&self, config: SessionConfig) -> Result<AcpSession> {
         self.inner.ensure_open()?;
         let params = setup_params(None, &config)?;
+        // The agent may stream for the session before answering.
+        let expecting = self.inner.routes.expect_new();
         let value = self
             .inner
             .rpc
@@ -426,7 +430,14 @@ impl AcpClient {
             .session_id
             .clone()
             .ok_or_else(|| AcpError::Protocol("session/new returned no sessionId".into()))?;
-        let opening = Opening::new(&self.inner, self.inner.routes.register(&id, Setup::New)?);
+        let deadline = Instant::now() + self.inner.timeouts.request;
+        let shared = self
+            .inner
+            .routes
+            .register(&id, Setup::New, deadline)
+            .await?;
+        drop(expecting);
+        let opening = Opening::new(&self.inner, shared);
         opening.shared.apply_setup(&setup);
         let session = AcpSession::new(opening.shared.clone(), self.clone());
         if let Err(error) = session.apply(&config).await {
@@ -444,6 +455,11 @@ impl AcpClient {
     /// already open on this client is refused with
     /// [`AcpError::SessionAlreadyOpen`], as by
     /// [`resume_session`](Self::resume_session).
+    ///
+    /// If the call is let go of before the agent answers, the session id
+    /// stays held until the agent does (or the request times out), so the
+    /// rest of its replay cannot reach a session loaded or resumed after
+    /// it; such a call waits for that first.
     pub async fn load_session(
         &self,
         session_id: &str,
@@ -454,18 +470,18 @@ impl AcpClient {
             return Err(AcpError::CapabilityMissing("session/load"));
         }
         let params = setup_params(Some(session_id), &config)?;
-        let opening = Opening::new(
+        let deadline = Instant::now() + self.inner.timeouts.request;
+        let mut opening = Opening::new(
             &self.inner,
-            self.inner.routes.register(session_id, Setup::Load)?,
+            self.inner
+                .routes
+                .register(session_id, Setup::Load, deadline)
+                .await?,
         );
         let shared = opening.shared.clone();
-        let result = self
-            .inner
-            .rpc
-            .request("session/load", params, Some(self.inner.timeouts.request))
-            .await;
+        let result = opening.request("session/load", params).await;
         shared.replaying.store(false, Ordering::SeqCst);
-        let value = result.map_err(|error| self.inner.explain(error))?;
+        let value = result?;
         if let Ok(setup) = serde_json::from_value::<SessionSetup>(value) {
             shared.apply_setup(&setup);
         }
@@ -496,16 +512,15 @@ impl AcpClient {
             return Err(AcpError::CapabilityMissing("session/resume"));
         }
         let params = setup_params(Some(session_id), &config)?;
-        let opening = Opening::new(
+        let deadline = Instant::now() + self.inner.timeouts.request;
+        let mut opening = Opening::new(
             &self.inner,
-            self.inner.routes.register(session_id, Setup::Resume)?,
+            self.inner
+                .routes
+                .register(session_id, Setup::Resume, deadline)
+                .await?,
         );
-        let value = self
-            .inner
-            .rpc
-            .request("session/resume", params, Some(self.inner.timeouts.request))
-            .await
-            .map_err(|error| self.inner.explain(error))?;
+        let value = opening.request("session/resume", params).await?;
         if let Ok(setup) = serde_json::from_value::<SessionSetup>(value) {
             opening.shared.apply_setup(&setup);
         }
@@ -588,9 +603,16 @@ async fn stop(inner: Arc<ClientInner>) -> ClientShutdownReport {
 /// let go of the call) takes the registration away again, so the id can be
 /// loaded or resumed later. The agent may still have the session open; it
 /// goes when the agent is shut down.
+///
+/// If the caller lets go while the agent has yet to answer `session/load`
+/// or `session/resume`, the registration stays, closed, until the answer
+/// comes or the request's deadline passes: until then the agent may still
+/// be replaying, and those updates belong to no later session.
 struct Opening<'a> {
     inner: &'a ClientInner,
     shared: Arc<SessionShared>,
+    /// The request sent and not yet answered, with its deadline.
+    asked: Option<(PendingResponse, Instant)>,
     finished: bool,
 }
 
@@ -599,8 +621,23 @@ impl<'a> Opening<'a> {
         Self {
             inner,
             shared,
+            asked: None,
             finished: false,
         }
+    }
+
+    /// Ask the agent to open the session, within the request timeout.
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        let inner = self.inner;
+        let deadline = Instant::now() + inner.timeouts.request;
+        let sent = tokio::time::timeout_at(deadline, inner.rpc.send_request(method, params))
+            .await
+            .unwrap_or_else(|_| Err(AcpError::Timeout(method.to_string())))
+            .map_err(|error| inner.explain(error))?;
+        let (pending, _) = self.asked.insert((sent, deadline));
+        let answer = inner.rpc.response(method, pending, Some(deadline)).await;
+        self.asked = None;
+        answer.map_err(|error| inner.explain(error))
     }
 
     fn finish(mut self) {
@@ -616,7 +653,24 @@ impl Drop for Opening<'_> {
         self.shared.closed.store(true, Ordering::SeqCst);
         self.shared.replaying.store(false, Ordering::SeqCst);
         self.inner.broker.cancel_session(&self.shared.id);
-        self.inner.routes.unregister(&self.shared);
+        let waiting = self.asked.take();
+        match (waiting, tokio::runtime::Handle::try_current()) {
+            (Some((mut pending, deadline)), Ok(runtime)) => {
+                let rpc = self.inner.rpc.clone();
+                let routes = self.inner.routes.clone();
+                let shared = self.shared.clone();
+                runtime.spawn(async move {
+                    if tokio::time::timeout_at(deadline, &mut pending.rx)
+                        .await
+                        .is_err()
+                    {
+                        rpc.forget(&pending);
+                    }
+                    routes.unregister(&shared);
+                });
+            }
+            _ => self.inner.routes.unregister(&self.shared),
+        }
     }
 }
 
@@ -644,12 +698,23 @@ fn setup_params(session_id: Option<&str>, config: &SessionConfig) -> Result<Valu
 #[derive(Default)]
 pub(crate) struct Routes {
     sessions: StdMutex<HashMap<String, Arc<SessionShared>>>,
-    /// Updates for sessions not yet registered (an agent may stream for a
-    /// new session before answering `session/new`).
-    orphans: StdMutex<HashMap<String, Vec<SessionEvent>>>,
+    /// Told when a registration goes, for an opening waiting on it.
+    released: Notify,
+    orphans: StdMutex<Orphans>,
 }
 
-/// At most this many updates are held for a session not yet registered.
+/// Updates for sessions not yet registered. An agent may stream for a new
+/// session before answering `session/new`, so they are held while one is
+/// being opened, and only then.
+#[derive(Default)]
+struct Orphans {
+    /// `session/new` requests in flight.
+    expected: usize,
+    held: HashMap<String, Vec<SessionEvent>>,
+    count: usize,
+}
+
+/// At most this many updates are held, across every unregistered session.
 const ORPHAN_LIMIT: usize = 256;
 
 fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -664,18 +729,68 @@ pub(crate) enum Setup {
     Resume,
 }
 
+/// A `session/new` in flight: while any is, updates for unknown sessions
+/// are held for it. When the last goes, whatever is held goes too.
+pub(crate) struct ExpectNew<'a> {
+    routes: &'a Routes,
+}
+
+impl Drop for ExpectNew<'_> {
+    fn drop(&mut self) {
+        let mut orphans = lock(&self.routes.orphans);
+        orphans.expected -= 1;
+        if orphans.expected == 0 {
+            orphans.held.clear();
+            orphans.count = 0;
+        }
+    }
+}
+
 impl Routes {
+    /// Hold updates for unknown sessions until the returned guard goes.
+    pub fn expect_new(&self) -> ExpectNew<'_> {
+        lock(&self.orphans).expected += 1;
+        ExpectNew { routes: self }
+    }
+
     /// Route `id`'s updates to a new session. Refused while `id` is open:
     /// replacing it would take the updates away from its handles, and a
-    /// second handle would get a turn guard of its own.
+    /// second handle would get a turn guard of its own. A registration
+    /// still being let go of (a close in progress, or an abandoned load
+    /// whose replay may still be arriving) is waited for, until `deadline`.
     ///
     /// Updates held for an unregistered `id` go to a new session (the
-    /// agent may stream before answering `session/new`). A loaded or
-    /// resumed session is registered before it is asked for, so anything
-    /// held for it is left over from an earlier one and is dropped.
-    pub fn register(&self, id: &str, setup: Setup) -> Result<Arc<SessionShared>> {
+    /// agent may stream before answering `session/new`), and what they
+    /// report is taken as the session's state. A loaded or resumed session
+    /// is registered before it is asked for, so anything held for it is
+    /// left over from an earlier one and is dropped.
+    pub async fn register(
+        &self,
+        id: &str,
+        setup: Setup,
+        deadline: Instant,
+    ) -> Result<Arc<SessionShared>> {
+        loop {
+            let released = self.released.notified();
+            tokio::pin!(released);
+            // Listening before looking, so a release in between is heard.
+            released.as_mut().enable();
+            if let Some(shared) = self.try_register(id, setup)? {
+                return Ok(shared);
+            }
+            if tokio::time::timeout_at(deadline, released).await.is_err() {
+                return Err(AcpError::SessionAlreadyOpen(id.to_string()));
+            }
+        }
+    }
+
+    /// Register `id`, or `None` while a closed registration still holds it.
+    fn try_register(&self, id: &str, setup: Setup) -> Result<Option<Arc<SessionShared>>> {
         let mut sessions = lock(&self.sessions);
-        if sessions.contains_key(id) {
+        if let Some(open) = sessions.get(id) {
+            if open.closed.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
             return Err(AcpError::SessionAlreadyOpen(id.to_string()));
         }
         let (tx, rx) = mpsc::unbounded_channel();
@@ -685,14 +800,20 @@ impl Routes {
             rx,
             setup == Setup::Load,
         ));
-        let held = lock(&self.orphans).remove(id);
-        if let (Setup::New, Some(held)) = (setup, held) {
+        let held = {
+            let mut orphans = lock(&self.orphans);
+            let held = orphans.held.remove(id).unwrap_or_default();
+            orphans.count -= held.len();
+            held
+        };
+        if setup == Setup::New {
             for event in held {
+                shared.observe(&event.update);
                 let _ = shared.tx.send(event);
             }
         }
         sessions.insert(id.to_string(), shared.clone());
-        Ok(shared)
+        Ok(Some(shared))
     }
 
     /// Stop routing to `shared`. Only that registration goes: a later one
@@ -704,16 +825,26 @@ impl Routes {
             .is_some_and(|open| std::ptr::eq(Arc::as_ptr(open), shared))
         {
             sessions.remove(&shared.id);
+            drop(sessions);
+            self.released.notify_waiters();
         }
     }
 
+    /// The sessions open now, leaving out any being let go of.
     pub fn open_sessions(&self) -> Vec<Arc<SessionShared>> {
-        lock(&self.sessions).values().cloned().collect()
+        lock(&self.sessions)
+            .values()
+            .filter(|shared| !shared.closed.load(Ordering::SeqCst))
+            .cloned()
+            .collect()
     }
 
     fn deliver(&self, session_id: &str, update: SessionUpdate, raw: Value) {
         let sessions = lock(&self.sessions);
         match sessions.get(session_id) {
+            // Closed: nothing reads its updates any more, and they must not
+            // reach a session opened under the same id later.
+            Some(shared) if shared.closed.load(Ordering::SeqCst) => {}
             Some(shared) => {
                 shared.observe(&update);
                 let event = SessionEvent {
@@ -725,14 +856,24 @@ impl Routes {
             }
             None => {
                 let mut orphans = lock(&self.orphans);
-                let held = orphans.entry(session_id.to_string()).or_default();
-                if held.len() < ORPHAN_LIMIT {
-                    held.push(SessionEvent {
+                if orphans.expected == 0 || orphans.count >= ORPHAN_LIMIT {
+                    tracing::debug!(
+                        target: "agent_framework::acp",
+                        session = session_id,
+                        "dropped an update for a session not open on this client"
+                    );
+                    return;
+                }
+                orphans.count += 1;
+                orphans
+                    .held
+                    .entry(session_id.to_string())
+                    .or_default()
+                    .push(SessionEvent {
                         update,
                         raw,
                         replayed: false,
                     });
-                }
             }
         }
     }
@@ -819,5 +960,67 @@ impl Dispatcher for ClientDispatcher {
                 Box::pin(async move { Err(error) })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update(n: usize) -> (SessionUpdate, Value) {
+        let raw = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": n.to_string()}});
+        (SessionUpdate::from_value(raw.clone()), raw)
+    }
+
+    fn held(routes: &Routes) -> usize {
+        let orphans = lock(&routes.orphans);
+        assert_eq!(
+            orphans.count,
+            orphans.held.values().map(Vec::len).sum::<usize>()
+        );
+        orphans.count
+    }
+
+    #[test]
+    fn updates_for_unknown_sessions_are_held_only_while_one_is_being_opened() {
+        let routes = Routes::default();
+        let (u, raw) = update(0);
+        routes.deliver("stray", u, raw);
+        assert_eq!(held(&routes), 0, "nothing is being opened");
+
+        let expecting = routes.expect_new();
+        // However many sessions the agent names, the total held is bounded.
+        for n in 0..ORPHAN_LIMIT * 3 {
+            let (u, raw) = update(n);
+            routes.deliver(&format!("s{n}"), u, raw);
+        }
+        assert_eq!(held(&routes), ORPHAN_LIMIT);
+        drop(expecting);
+        assert_eq!(
+            held(&routes),
+            0,
+            "the last opening takes what is held with it"
+        );
+        assert!(lock(&routes.orphans).held.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_session_takes_and_reads_what_was_held_for_it() {
+        let routes = Routes::default();
+        let expecting = routes.expect_new();
+        let options = json!({"sessionUpdate": "config_option_update", "configOptions": [{
+            "id": "model", "name": "Model", "category": "model", "type": "select",
+            "currentValue": "m1", "options": [{"value": "m1", "name": "M1"}],
+        }]});
+        routes.deliver("s1", SessionUpdate::from_value(options.clone()), options);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let shared = routes.register("s1", Setup::New, deadline).await.unwrap();
+        drop(expecting);
+        assert_eq!(held(&routes), 0);
+        assert!(shared.events.lock().await.try_recv().is_ok());
+        assert_eq!(
+            shared.reported(crate::SelectionKind::Model).as_deref(),
+            Some("m1")
+        );
     }
 }

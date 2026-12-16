@@ -785,6 +785,150 @@ async fn selections_on_one_session_run_one_at_a_time() {
 }
 
 #[tokio::test]
+async fn a_prompt_waits_for_a_selection_in_progress() {
+    let dir = workspace("prompt-after-selection");
+    let client = connect(&[], Host::new(PermissionDecision::AllowOnce)).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let other = session.clone();
+    let mut selecting = Box::pin(session.select_model("fake-deep"));
+    assert!(futures::poll!(&mut selecting).is_pending());
+    // Sent from another handle while the selection is with the agent: it
+    // waits for the answer rather than running on an unknown model.
+    let (selected, turn) = tokio::join!(selecting, other.prompt_text("which model"));
+    selected.unwrap();
+    let (events, _) = turn.unwrap().collect_all().await.unwrap();
+    assert!(
+        text_of(&events).contains("[fake-deep]"),
+        "{}",
+        text_of(&events)
+    );
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
+async fn a_prompt_is_refused_once_the_agent_reports_another_model() {
+    let dir = workspace("model-drift");
+    let client = connect(&["model-drift"], Host::new(PermissionDecision::AllowOnce)).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    session.select_model("fake-deep").await.unwrap();
+    let (events, outcome) = session
+        .prompt_text("first")
+        .await
+        .unwrap()
+        .collect_all()
+        .await
+        .unwrap();
+    assert!(text_of(&events).contains("[fake-deep]"));
+    // The agent went back to its first model at the end of the turn.
+    assert_eq!(outcome.reported_model.as_deref(), Some("fake-fast"));
+    let refused = session.prompt_text("second").await.map(|_| ()).unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            AcpError::SelectionNotApplied { requested, reported, .. }
+                if requested == "fake-deep" && reported.as_deref() == Some("fake-fast")
+        ),
+        "{refused}"
+    );
+    // Selecting again puts it right.
+    session.select_model("fake-deep").await.unwrap();
+    let (events, _) = session
+        .prompt_text("third")
+        .await
+        .unwrap()
+        .collect_all()
+        .await
+        .unwrap();
+    assert!(text_of(&events).contains("[fake-deep]"));
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
+async fn a_cancel_the_agent_never_reads_gives_up_within_its_grace() {
+    let dir = workspace("unread-cancel");
+    let client = AcpClient::builder(fake(&["stops-reading"]))
+        .timeouts(Timeouts {
+            cancel_grace: Duration::from_millis(200),
+            request: Duration::from_secs(1),
+            ..quick()
+        })
+        .connect()
+        .await
+        .unwrap();
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    // Each cancellation is small; once the pipe to the agent is full, the
+    // next one cannot be written and gives up rather than waiting.
+    let gave_up = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Err(error) = session.cancel().await {
+                return error;
+            }
+        }
+    })
+    .await
+    .expect("a cancellation stops waiting for an agent that does not read");
+    assert!(
+        matches!(&gave_up, AcpError::Timeout(method) if method == "session/cancel"),
+        "{gave_up}"
+    );
+    let report = tokio::time::timeout(Duration::from_secs(30), client.shutdown())
+        .await
+        .expect("shutdown finishes");
+    assert!(report.is_clean(), "{report:?}");
+}
+
+#[tokio::test]
+async fn an_abandoned_load_does_not_replay_into_the_session_opened_after_it() {
+    let dir = workspace("abandoned-load");
+    let client = connect(&["late"], Host::new(PermissionDecision::AllowOnce)).await;
+    let first = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let id = first.id().to_string();
+    first.close().await.unwrap();
+    // Let go of the load while the agent is part way through its replay.
+    let abandoned = tokio::time::timeout(
+        Duration::from_millis(150),
+        client.load_session(&id, SessionConfig::new(&dir)),
+    )
+    .await;
+    assert!(abandoned.is_err());
+    let resumed = client
+        .resume_session(&id, SessionConfig::new(&dir))
+        .await
+        .unwrap();
+    let (events, _) = resumed
+        .prompt_text("quick")
+        .await
+        .unwrap()
+        .collect_all()
+        .await
+        .unwrap();
+    // Only this turn's work: none of the abandoned load's history.
+    assert!(
+        !text_of(&events).contains("Earlier"),
+        "{}",
+        text_of(&events)
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| e.raw.get("toolCallId").and_then(|v| v.as_str()) != Some("call-replayed")),
+        "{events:?}"
+    );
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
+async fn updates_sent_before_a_new_session_is_answered_count_towards_its_state() {
+    let dir = workspace("early-config");
+    let client = connect(&["early-config"], Host::new(PermissionDecision::AllowOnce)).await;
+    let session = client.new_session(SessionConfig::new(&dir)).await.unwrap();
+    let models = session.models().expect("the catalog came in an update");
+    assert_eq!(models.current.as_deref(), Some("fake-fast"));
+    session.select_model("fake-deep").await.unwrap();
+    assert!(client.shutdown().await.is_clean());
+}
+
+#[tokio::test]
 async fn a_closed_handle_cannot_act_on_the_session_reopened_under_its_id() {
     let dir = workspace("stale-handle");
     let client = connect(&["slow"], Host::new(PermissionDecision::AllowOnce)).await;
@@ -1049,6 +1193,52 @@ async fn helpers_outliving_an_acknowledged_close_are_stopped_and_nothing_else_is
     assert!(agent_framework_sandbox::is_alive(&unrelated_id));
     unrelated.kill().unwrap();
     unrelated.wait().unwrap();
+}
+
+#[tokio::test]
+async fn the_agent_adapter_will_not_continue_a_session_by_starting_afresh() {
+    let dir = workspace("agent-no-resume");
+    let agent = AcpAgent::builder(fake(&["no-resume"]))
+        .cwd(&dir)
+        .permission_handler(Host::new(PermissionDecision::AllowOnce))
+        .timeouts(quick())
+        .build();
+    let mut session = agent.create_session();
+    agent
+        .run(vec![Message::user("first")], Some(&mut session))
+        .await
+        .unwrap();
+    // The agent cannot take this session up again, so the follow-up is
+    // refused rather than run without its history.
+    let refused = agent
+        .run(vec![Message::user("second")], Some(&mut session))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("session/resume"), "{refused}");
+    assert_eq!(notes(&dir), "first\n");
+}
+
+#[tokio::test]
+async fn the_agent_adapter_refuses_content_it_cannot_send() {
+    use agent_framework_core::types::{Content, DataContent, Role};
+    let dir = workspace("agent-image");
+    let agent = AcpAgent::builder(fake(&[]))
+        .cwd(&dir)
+        .permission_handler(Host::new(PermissionDecision::AllowOnce))
+        .timeouts(quick())
+        .build();
+    let picture = Message::with_contents(
+        Role::user(),
+        vec![
+            Content::text("what is in this picture?"),
+            Content::Data(DataContent::from_bytes(b"\x89PNG", "image/png")),
+        ],
+    );
+    // The fake agent does not take images: the run says so, and nothing
+    // runs without the picture.
+    let refused = agent.run(vec![picture], None).await.unwrap_err();
+    assert!(refused.to_string().contains("images"), "{refused}");
+    assert_eq!(notes(&dir), "");
 }
 
 #[tokio::test]

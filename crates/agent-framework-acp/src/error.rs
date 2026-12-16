@@ -155,6 +155,10 @@ pub enum AcpError {
     /// The agent does not offer something this call needs.
     #[error("the agent does not support {0}")]
     CapabilityMissing(&'static str),
+    /// A run's messages hold content that cannot be sent in an ACP prompt
+    /// (named here). It is refused rather than quietly left out.
+    #[error("{0} cannot be sent to the agent in a prompt")]
+    UnsupportedPrompt(String),
     /// The agent answered a request with an error.
     #[error("{method} failed: {error}")]
     Rpc {
@@ -179,7 +183,10 @@ pub enum AcpError {
     #[error("the session already has a prompt turn in progress")]
     TurnInProgress,
     /// The session is already open on this client. Use the handle you
-    /// have, or close it before loading or resuming it again.
+    /// have, or close it before loading or resuming it again. A session
+    /// still being closed, or let go of part way through being loaded, is
+    /// waited for first, up to [`Timeouts::request`](crate::Timeouts::request);
+    /// this is returned if it is still held after that.
     #[error("session {0} is already open on this client")]
     SessionAlreadyOpen(String),
     /// The session has been closed. Its handles can no longer act on it,
@@ -221,6 +228,7 @@ impl From<AcpError> for agent_framework_core::Error {
             | AcpError::SelectionNotApplied { .. }
             | AcpError::SelectionInterrupted { .. }
             | AcpError::CapabilityMissing(_) => Error::AgentInitialization(error.to_string()),
+            AcpError::UnsupportedPrompt(_) => Error::Content(error.to_string()),
             other => Error::AgentExecution(other.to_string()),
         }
     }

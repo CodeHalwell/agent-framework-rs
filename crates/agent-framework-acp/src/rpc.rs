@@ -208,7 +208,7 @@ impl RpcConnection {
         timeout: Option<Duration>,
     ) -> Result<Value, AcpError> {
         let deadline = timeout.map(|limit| tokio::time::Instant::now() + limit);
-        let response = match deadline {
+        let mut response = match deadline {
             Some(deadline) => {
                 match tokio::time::timeout_at(deadline, self.send_request(method, params)).await {
                     Ok(sent) => sent?,
@@ -217,15 +217,27 @@ impl RpcConnection {
             }
             None => self.send_request(method, params).await?,
         };
+        self.response(method, &mut response, deadline).await
+    }
+
+    /// Wait for the answer to a request sent with
+    /// [`send_request`](Self::send_request), until `deadline`. Dropping
+    /// the future leaves `response` with the caller, still waiting.
+    pub async fn response(
+        &self,
+        method: &str,
+        response: &mut PendingResponse,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Value, AcpError> {
         let outcome = match deadline {
-            Some(deadline) => match tokio::time::timeout_at(deadline, response.rx).await {
+            Some(deadline) => match tokio::time::timeout_at(deadline, &mut response.rx).await {
                 Ok(outcome) => outcome,
                 Err(_) => {
                     lock(&self.pending).remove(&response.id);
                     return Err(AcpError::Timeout(method.to_string()));
                 }
             },
-            None => response.rx.await,
+            None => (&mut response.rx).await,
         };
         match outcome {
             Ok(Response {
@@ -236,6 +248,11 @@ impl RpcConnection {
             }) => Err(AcpError::rpc(method, error)),
             Err(_) => Err(self.closed_error()),
         }
+    }
+
+    /// Stop waiting for `response`: an answer arriving later is ignored.
+    pub fn forget(&self, response: &PendingResponse) {
+        lock(&self.pending).remove(&response.id);
     }
 
     /// Send a request now; its response arrives on the returned receiver.

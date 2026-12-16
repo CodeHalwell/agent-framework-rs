@@ -8,10 +8,15 @@
 //!   from the wire before it runs, by shared reference, and the answer is
 //!   applied to the request it was built from. Nothing the handler does can
 //!   move a decision onto another call.
-//! - **One decision per call.** A second request for a call already decided
-//!   gets the same answer without asking again; a request arriving while an
-//!   earlier one for the same call is still with the host joins it, so both
-//!   receive the one answer and neither is left unanswered.
+//! - **One decision per call and scope.** A second request for a call
+//!   already decided gets the same answer without asking again, provided it
+//!   asks for the same thing: the same tool, arguments and locations. If any
+//!   of those has changed, the host is asked again. A request arriving while
+//!   an earlier one for the same call and scope is still with the host joins
+//!   it, so both receive the one answer and neither is left unanswered.
+//! - **Abandoned requests are forgotten.** If the agent withdraws a request
+//!   (`$/cancel_request`) and nothing else waits on the host's answer, the
+//!   host's decision is dropped rather than kept for a later request.
 //! - **No re-approval of finished work.** A request for a call the agent
 //!   has already reported completed or failed (including one replayed from
 //!   history by `session/load`) is refused without asking: replaying a
@@ -187,6 +192,38 @@ fn choose(decision: PermissionDecision, options: &[PermissionOption]) -> Option<
 
 type Decision = Shared<BoxFuture<'static, (PermissionDecision, bool)>>;
 
+/// What a decision was given for: a changed tool, argument or location is a
+/// different question, and is asked again.
+#[derive(Debug, Clone, PartialEq)]
+struct Scope {
+    tool_name: Option<String>,
+    kind: Option<ToolKind>,
+    arguments: Option<Value>,
+    locations: Vec<ToolCallLocation>,
+}
+
+impl Scope {
+    fn of(request: &PermissionRequest) -> Self {
+        Self {
+            tool_name: request.tool_name.clone(),
+            kind: request.kind,
+            arguments: request.arguments.clone(),
+            locations: request.locations.clone(),
+        }
+    }
+}
+
+/// A decision still with the host.
+struct Pending {
+    id: u64,
+    call: String,
+    scope: Scope,
+    decision: Decision,
+    /// Requests waiting on it. When the last is withdrawn the entry goes,
+    /// and the host's decision with it.
+    waiters: usize,
+}
+
 #[derive(Default)]
 struct Ledger {
     /// Each call's last reported status.
@@ -194,11 +231,41 @@ struct Ledger {
     /// What the agent has reported of each unfinished call, its output
     /// left out: a permission request may carry only what changed.
     known: HashMap<String, ToolCallFields>,
-    /// Calls decided, and how.
-    decided: HashMap<String, PermissionDecision>,
+    /// Each call's latest decision, and what it was given for.
+    decided: HashMap<String, (Scope, PermissionDecision)>,
     /// Decisions still with the host.
-    pending: HashMap<String, Decision>,
+    pending: Vec<Pending>,
+    next_pending: u64,
     log: Vec<PermissionRecord>,
+}
+
+/// One request's interest in a pending decision. Dropped unanswered, it
+/// withdraws; the last to withdraw removes the entry.
+struct Waiter {
+    session: Option<Arc<SessionLedger>>,
+    id: u64,
+}
+
+impl Waiter {
+    /// The request has its answer and no longer withdraws on drop.
+    fn answered(mut self) {
+        self.session = None;
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let mut ledger = lock(&session.ledger);
+        if let Some(at) = ledger.pending.iter().position(|p| p.id == self.id) {
+            ledger.pending[at].waiters -= 1;
+            if ledger.pending[at].waiters == 0 {
+                ledger.pending.swap_remove(at);
+            }
+        }
+    }
 }
 
 struct SessionLedger {
@@ -355,7 +422,13 @@ impl PermissionBroker {
             return Box::pin(async move { Ok(reply) });
         }
 
-        if let Some(&decision) = ledger.decided.get(&call) {
+        let scope = Scope::of(&parsed);
+        if let Some((_, decision)) = ledger
+            .decided
+            .get(&call)
+            .filter(|(decided, _)| *decided == scope)
+        {
+            let decision = *decision;
             let option = choose(decision, &parsed.options);
             ledger
                 .log
@@ -364,8 +437,19 @@ impl PermissionBroker {
             return Box::pin(async move { Ok(reply) });
         }
 
-        let (decision, source) = match ledger.pending.get(&call) {
-            Some(existing) => (existing.clone(), DecisionSource::Joined),
+        let joined = ledger
+            .pending
+            .iter_mut()
+            .find(|p| p.call == call && p.scope == scope);
+        let (id, decision, source) = match joined {
+            Some(existing) => {
+                existing.waiters += 1;
+                (
+                    existing.id,
+                    existing.decision.clone(),
+                    DecisionSource::Joined,
+                )
+            }
             None => {
                 let handler = self.handler.clone();
                 let mut cancelled = session.cancel.subscribe();
@@ -380,15 +464,28 @@ impl PermissionBroker {
                     }
                 });
                 let shared = future.shared();
-                ledger.pending.insert(call.clone(), shared.clone());
-                (shared, DecisionSource::Host)
+                let id = ledger.next_pending;
+                ledger.next_pending += 1;
+                ledger.pending.push(Pending {
+                    id,
+                    call: call.clone(),
+                    scope: scope.clone(),
+                    decision: shared.clone(),
+                    waiters: 1,
+                });
+                (id, shared, DecisionSource::Host)
             }
         };
         drop(ledger);
         let generation = *session.cancel.borrow();
+        let waiter = Waiter {
+            session: Some(session.clone()),
+            id,
+        };
 
         Box::pin(async move {
             let (decision, was_cancelled) = decision.await;
+            waiter.answered();
             let mut ledger = lock(&session.ledger);
             // Cancelled since the request came, the host's answer arriving
             // first or not: the agent is told cancelled.
@@ -397,11 +494,12 @@ impl PermissionBroker {
             // answer for finished work is a refusal, whatever was decided.
             let finished =
                 !was_cancelled && ledger.status.get(&call).is_some_and(|s| s.is_terminal());
-            // Only the request that asked the host settles the ledger.
-            if source == DecisionSource::Host {
-                ledger.pending.remove(&call);
+            // The first request to hear the answer settles the ledger, for
+            // every request waiting on it.
+            if let Some(at) = ledger.pending.iter().position(|p| p.id == id) {
+                ledger.pending.swap_remove(at);
                 if !was_cancelled && !finished {
-                    ledger.decided.insert(call.clone(), decision);
+                    ledger.decided.insert(call.clone(), (scope, decision));
                 }
             }
             let (decision, source) = if was_cancelled {
@@ -676,6 +774,115 @@ mod tests {
             Some("cancelled")
         );
         assert_eq!(broker.log("s")[0].source, DecisionSource::Cancelled);
+    }
+
+    fn request_for(call: &str, path: &str) -> Value {
+        json!({
+            "sessionId": "s",
+            "toolCall": {"toolCallId": call, "title": "Edit", "kind": "edit",
+                         "rawInput": {"path": path}, "locations": [{"path": path}]},
+            "options": options(),
+        })
+    }
+
+    /// Allows edits to `a` and nothing else, counting what it is asked.
+    struct OnlyA(AtomicUsize);
+
+    #[async_trait]
+    impl PermissionHandler for OnlyA {
+        async fn decide(&self, request: &PermissionRequest) -> PermissionDecision {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if request.arguments == Some(json!({"path": "a"})) {
+                PermissionDecision::AllowOnce
+            } else {
+                PermissionDecision::RejectOnce
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_decision_is_not_reused_for_a_changed_request() {
+        let handler = Arc::new(OnlyA(AtomicUsize::new(0)));
+        let broker = PermissionBroker::new(handler.clone());
+        let first = broker.request(request_for("c1", "a")).await.unwrap();
+        assert_eq!(selected(&first), Some("yes"));
+        // The same call, now pointed elsewhere: asked again, and refused.
+        let moved = broker.request(request_for("c1", "b")).await.unwrap();
+        assert_eq!(selected(&moved), Some("no"));
+        assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+        // The same question as last time is answered from the ledger.
+        let again = broker.request(request_for("c1", "b")).await.unwrap();
+        assert_eq!(selected(&again), Some("no"));
+        assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+        // A different title alone is the same question.
+        let mut retitled = request_for("c1", "b");
+        retitled["toolCall"]["title"] = json!("Edit b");
+        let again = broker.request(retitled).await.unwrap();
+        assert_eq!(selected(&again), Some("no"));
+        assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_request_does_not_join_a_different_pending_one() {
+        let handler = Arc::new(OnlyA(AtomicUsize::new(0)));
+        let broker = PermissionBroker::new(handler.clone());
+        let a = broker.request(request_for("c1", "a"));
+        let b = broker.request(request_for("c1", "b"));
+        let (a, b) = tokio::join!(a, b);
+        assert_eq!(selected(&a.unwrap()), Some("yes"));
+        assert_eq!(selected(&b.unwrap()), Some("no"));
+        assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_request_leaves_nothing_for_the_next() {
+        /// Never answers its first request; allows the rest.
+        struct FirstNever(AtomicUsize);
+        #[async_trait]
+        impl PermissionHandler for FirstNever {
+            async fn decide(&self, _request: &PermissionRequest) -> PermissionDecision {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    futures::future::pending::<()>().await;
+                }
+                PermissionDecision::AllowOnce
+            }
+        }
+        let handler = Arc::new(FirstNever(AtomicUsize::new(0)));
+        let broker = PermissionBroker::new(handler.clone());
+        // The agent withdraws its request while the host is deciding.
+        let withdrawn = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            broker.request(request("c1")),
+        )
+        .await;
+        assert!(withdrawn.is_err());
+        assert!(lock(&broker.session("s").ledger).pending.is_empty());
+        // The turn is cancelled; a later turn asks about the same call.
+        broker.cancel_session("s");
+        let reply = broker.request(request("c1")).await.unwrap();
+        assert_eq!(selected(&reply), Some("yes"));
+        assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+        assert_eq!(broker.log("s")[0].source, DecisionSource::Host);
+    }
+
+    #[tokio::test]
+    async fn a_joined_request_settles_the_ledger_when_the_first_is_withdrawn() {
+        let handler = Arc::new(Counting(AtomicUsize::new(0), PermissionDecision::AllowOnce));
+        let broker = PermissionBroker::new(handler.clone());
+        let first = broker.request(request("c1"));
+        let joined = broker.request(request("c1"));
+        drop(first);
+        assert_eq!(selected(&joined.await.unwrap()), Some("yes"));
+        {
+            let session = broker.session("s");
+            let ledger = lock(&session.ledger);
+            assert!(ledger.pending.is_empty());
+            assert_eq!(ledger.decided["c1"].1, PermissionDecision::AllowOnce);
+        }
+        let again = broker.request(request("c1")).await.unwrap();
+        assert_eq!(selected(&again), Some("yes"));
+        assert_eq!(handler.0.load(Ordering::SeqCst), 1);
     }
 
     #[test]

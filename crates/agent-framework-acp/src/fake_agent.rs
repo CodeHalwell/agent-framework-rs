@@ -20,6 +20,8 @@
 //!   fields instead of config options.
 //! - `model-exit` — the process exits while a model is being selected.
 //! - `model-ignored` — model selections are accepted but not applied.
+//! - `model-drift` — at the end of each prompt the agent goes back to its
+//!   first model, and says so in a `config_option_update`.
 //! - `replay-bug` — every prompt first re-asks permission for each call
 //!   already completed (including those replayed by `session/load`), then
 //!   asks for its new call twice at once.
@@ -29,7 +31,10 @@
 //!   answered, as a wedged agent does.
 //! - `chatty` — after the first message, streams a chunk every millisecond
 //!   and never ends the turn, cancelled or not.
-//! - `late` — answers each prompt half a second after its first message.
+//! - `late` — answers each prompt half a second after its first message,
+//!   and replays history for `session/load` half a second an update.
+//! - `early-config` — `session/new` sends the session's config options in
+//!   an update before answering, and leaves them out of the answer.
 //! - `hung-shutdown` — ignores SIGTERM and the end of its input.
 //! - `detached-helper` — `session/new` starts a helper in a session of its
 //!   own that outlives `session/close`; its PID is appended to the file
@@ -232,6 +237,18 @@ impl Agent {
                 let id = self.name("fake-session");
                 let mut setup = self.open(&id, &params);
                 setup["sessionId"] = json!(id);
+                if self.has("early-config") {
+                    if let Some(options) = setup
+                        .as_object_mut()
+                        .and_then(|s| s.remove("configOptions"))
+                    {
+                        self.update(
+                            &id,
+                            json!({"sessionUpdate": "config_option_update", "configOptions": options}),
+                        )
+                        .await;
+                    }
+                }
                 if self.has("detached-helper") {
                     spawn_helper();
                 }
@@ -248,6 +265,9 @@ impl Agent {
                     }),
                 ] {
                     self.update(&session_id, update).await;
+                    if self.has("late") {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
                 }
                 if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
                     session.completed.push("call-replayed".into());
@@ -420,6 +440,19 @@ impl Agent {
         } else {
             self.update(session_id, json!({"sessionUpdate": "tool_call_update", "toolCallId": call, "status": "failed"})).await;
             self.update(session_id, json!({"sessionUpdate": "agent_message_chunk", "content": text(" Permission refused; notes.txt unchanged."), "messageId": message})).await;
+        }
+        if self.has("model-drift") {
+            let options = lock(&self.sessions).get_mut(session_id).map(|session| {
+                session.model = MODELS[0].0.to_string();
+                self.config_options(session)
+            });
+            if let Some(options) = options {
+                self.update(
+                    session_id,
+                    json!({"sessionUpdate": "config_option_update", "configOptions": options}),
+                )
+                .await;
+            }
         }
         Ok(json!({
             "stopReason": "end_turn",

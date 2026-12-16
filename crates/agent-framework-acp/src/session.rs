@@ -226,6 +226,13 @@ impl SessionState {
         }
     }
 
+    fn selection(&self, kind: SelectionKind) -> &Selection {
+        match kind {
+            SelectionKind::Model => &self.model,
+            SelectionKind::Mode => &self.mode,
+        }
+    }
+
     fn selection_mut(&mut self, kind: SelectionKind) -> &mut Selection {
         match kind {
             SelectionKind::Model => &mut self.model,
@@ -305,7 +312,7 @@ impl SessionShared {
         }
     }
 
-    fn reported(&self, kind: SelectionKind) -> Option<String> {
+    pub(crate) fn reported(&self, kind: SelectionKind) -> Option<String> {
         lock(&self.state).catalog(kind).and_then(|(c, _)| c.current)
     }
 }
@@ -442,6 +449,13 @@ impl AcpSession {
     /// the session refuses prompts until a selection succeeds. Selections
     /// on a session, from any of its handles, run one at a time. Once the
     /// session is closed they fail with [`AcpError::SessionClosed`].
+    ///
+    /// Where the agent offers config options, its answer reports what is in
+    /// effect and that report is the confirmation. Agents that offer only
+    /// the older `models` / `modes` fields answer `session/set_model` and
+    /// `session/set_mode` with nothing to check, so there their acceptance
+    /// is all the confirmation the protocol allows. Either way, if the agent
+    /// later reports something else, the next prompt is refused.
     pub async fn select_model(&self, model: &str) -> Result<()> {
         self.select(SelectionKind::Model, model).await
     }
@@ -531,6 +545,8 @@ impl AcpSession {
                     state.config_options = options;
                 }
             }
+            // The older methods answer with nothing to check: acceptance is
+            // the only confirmation there is, until the agent reports again.
             Via::LegacyModel => {
                 if let Some(models) = &mut state.legacy_models {
                     models.current_model_id = requested.to_string();
@@ -557,14 +573,35 @@ impl AcpSession {
     }
 
     /// Send a prompt and stream the turn. One turn runs at a time.
+    ///
+    /// A prompt waits for a selection in progress on the session, and is
+    /// refused if a selection failed or was interrupted, or if the agent
+    /// has since reported a model or mode other than the one selected
+    /// ([`AcpError::SelectionNotApplied`]): a turn never runs on a choice
+    /// the host did not make.
     pub async fn prompt(&self, prompt: Vec<ContentBlock>) -> Result<PromptTurn> {
         let inner = self.client.inner.clone();
         self.ensure_open()?;
+        // Held until the prompt is written, so no selection is in flight
+        // between the check below and the agent reading the prompt.
+        let _no_selection = self.shared.selecting.lock().await;
+        self.ensure_open()?;
         {
             let state = lock(&self.shared.state);
-            for selection in [&state.mode, &state.model] {
-                if let Selection::Failed(error) = selection {
-                    return Err(error.clone());
+            for kind in [SelectionKind::Mode, SelectionKind::Model] {
+                match &state.selection(kind) {
+                    Selection::Failed(error) => return Err(error.clone()),
+                    Selection::Confirmed(selected) => {
+                        let reported = state.catalog(kind).and_then(|(c, _)| c.current);
+                        if reported.as_deref() != Some(selected.as_str()) {
+                            return Err(AcpError::SelectionNotApplied {
+                                kind,
+                                requested: selected.clone(),
+                                reported,
+                            });
+                        }
+                    }
+                    Selection::Unset => {}
                 }
             }
         }
@@ -617,6 +654,12 @@ impl AcpSession {
     /// permission requests `cancelled`. The turn ends when the agent
     /// replies, normally with [`StopReason::Cancelled`].
     ///
+    /// Pending permission requests are answered at once. Sending the
+    /// cancellation waits at most
+    /// [`Timeouts::cancel_grace`](crate::Timeouts::cancel_grace) for the
+    /// agent to take it, then fails with [`AcpError::Timeout`]; a message
+    /// cut off that way closes the agent's input, as for any other request.
+    ///
     /// Does nothing once the session is closed: closing it answered its
     /// permission requests, and its id may since belong to a session
     /// loaded or resumed again.
@@ -635,10 +678,13 @@ async fn cancel(inner: &ClientInner, shared: &SessionShared) -> Result<()> {
         return Ok(());
     }
     inner.broker.cancel_session(&shared.id);
-    inner
+    // An agent that has stopped reading cannot hold the caller here.
+    let notify = inner
         .rpc
-        .notify("session/cancel", json!({"sessionId": shared.id}))
+        .notify("session/cancel", json!({"sessionId": shared.id}));
+    tokio::time::timeout(inner.timeouts.cancel_grace, notify)
         .await
+        .unwrap_or_else(|_| Err(AcpError::Timeout("session/cancel".into())))
 }
 
 /// A prompt turn in progress: a stream of the agent's updates, ending when

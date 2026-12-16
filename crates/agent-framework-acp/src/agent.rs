@@ -7,8 +7,8 @@ use agent_framework_core::agent::{AgentRunOptions, AgentRunStream, SupportsAgent
 use agent_framework_core::error::Result;
 use agent_framework_core::session::AgentSession;
 use agent_framework_core::types::{
-    AgentResponse, AgentResponseUpdate, Content, FinishReason, Message, Role, TextReasoningContent,
-    UsageContent, UsageDetails,
+    AgentResponse, AgentResponseUpdate, Content, DataContent, FinishReason, Message, Role,
+    TextReasoningContent, UsageContent, UsageDetails,
 };
 use agent_framework_sandbox::{ExecutionBoundary, LocalProcessBoundary};
 use async_trait::async_trait;
@@ -21,7 +21,7 @@ use crate::error::AcpError;
 use crate::fs::FileSystemAccess;
 use crate::permissions::{PermissionHandler, RejectAll};
 use crate::providers::Provider;
-use crate::schema::{ContentBlock, McpServer, SessionUpdate, StopReason};
+use crate::schema::{ContentBlock, McpServer, PromptCapabilities, SessionUpdate, StopReason};
 use crate::session::{AcpSession, SessionConfig, SessionEvent};
 
 /// The provider name recorded for telemetry.
@@ -245,7 +245,7 @@ impl AcpAgent {
     ) -> mpsc::UnboundedReceiver<Result<AgentResponseUpdate>> {
         let (tx, rx) = mpsc::unbounded_channel();
         let agent = self.clone();
-        let prompt = format_prompt(messages);
+        let messages = messages.to_vec();
         let model = options
             .chat_options
             .as_ref()
@@ -264,7 +264,7 @@ impl AcpAgent {
             // shutdown below still runs.
             let closed = tx.clone();
             let driven = tokio::select! {
-                result = agent.drive(&client, prompt, resume, model, &tx) => Some(result),
+                result = agent.drive(&client, &messages, resume, model, &tx) => Some(result),
                 () = closed.closed() => None,
             };
             let report = client.shutdown().await;
@@ -299,14 +299,11 @@ impl AcpAgent {
         match resume {
             Some(id) if capabilities.supports_resume() => client.resume_session(&id, config).await,
             Some(id) if capabilities.load_session => Ok(client.load_session(&id, config).await?.0),
-            Some(id) => {
-                tracing::warn!(
-                    target: "agent_framework::acp",
-                    session = %id,
-                    "the agent can neither resume nor load sessions; starting a new one"
-                );
-                client.new_session(config).await
-            }
+            // Starting afresh would quietly lose the conversation the
+            // caller asked to continue.
+            Some(_) => Err(AcpError::CapabilityMissing(
+                "session/resume or session/load, needed to continue a session",
+            )),
             None => client.new_session(config).await,
         }
     }
@@ -314,13 +311,16 @@ impl AcpAgent {
     async fn drive(
         &self,
         client: &AcpClient,
-        prompt: String,
+        messages: &[Message],
         resume: Option<String>,
         model: Option<String>,
         tx: &mpsc::UnboundedSender<Result<AgentResponseUpdate>>,
     ) -> std::result::Result<AgentResponseUpdate, AcpError> {
+        // Checked before a session is opened, so a refused prompt leaves
+        // nothing behind.
+        let prompt = prompt_blocks(messages, &client.capabilities().prompt_capabilities)?;
         let session = self.open(client, resume, model).await?;
-        let mut turn = session.prompt(vec![ContentBlock::text(prompt)]).await?;
+        let mut turn = session.prompt(prompt).await?;
         while let Some(event) = turn.next().await {
             if let Some(update) = to_update(&event) {
                 let _ = tx.send(Ok(update));
@@ -436,8 +436,9 @@ fn to_update(event: &SessionEvent) -> Option<AgentResponseUpdate> {
     })
 }
 
-/// The prompt for a run: a lone user message's text, otherwise each
-/// message on its own paragraph under its role.
+/// The text of a run's prompt: a lone user message's text, otherwise each
+/// message on its own paragraph under its role. Content other than text is
+/// not included here; the run sends it alongside (see [`AcpAgent`]).
 pub fn format_prompt(messages: &[Message]) -> String {
     match messages {
         [] => String::new(),
@@ -448,6 +449,82 @@ pub fn format_prompt(messages: &[Message]) -> String {
             .collect::<Vec<_>>()
             .join("\n\n"),
     }
+}
+
+/// The prompt for a run: the text as [`format_prompt`] gives it, then the
+/// messages' images (where the agent takes them) and linked resources, in
+/// order. Anything else that would carry meaning to the agent is refused
+/// rather than left out.
+fn prompt_blocks(
+    messages: &[Message],
+    accepts: &PromptCapabilities,
+) -> std::result::Result<Vec<ContentBlock>, AcpError> {
+    let mut blocks = Vec::new();
+    let text = format_prompt(messages);
+    if !text.is_empty() {
+        blocks.push(ContentBlock::text(text));
+    }
+    for content in messages.iter().flat_map(|m| &m.contents) {
+        match content {
+            // In the text above, or not part of what is asked.
+            Content::Text(_) | Content::TextReasoning(_) | Content::Usage(_) => {}
+            Content::Data(data) => blocks.push(image_block(data, accepts)?),
+            Content::Uri(link) => blocks.push(ContentBlock::ResourceLink {
+                uri: link.uri.clone(),
+                name: link
+                    .uri
+                    .rsplit('/')
+                    .find(|part| !part.is_empty())
+                    .unwrap_or(&link.uri)
+                    .to_string(),
+                mime_type: Some(link.media_type.clone()).filter(|m| !m.is_empty()),
+            }),
+            other => {
+                let kind = serde_json::to_value(other)
+                    .ok()
+                    .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or_else(|| "content of an unknown kind".into());
+                return Err(AcpError::UnsupportedPrompt(kind));
+            }
+        }
+    }
+    if blocks.is_empty() {
+        blocks.push(ContentBlock::text(""));
+    }
+    Ok(blocks)
+}
+
+/// An image from a base64 `data:` URI, if the agent takes images.
+fn image_block(
+    data: &DataContent,
+    accepts: &PromptCapabilities,
+) -> std::result::Result<ContentBlock, AcpError> {
+    let (header, payload) = data
+        .uri
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(','))
+        .unwrap_or_default();
+    let (declared, encoding) = header.split_once(';').unwrap_or((header, ""));
+    let mime_type = data
+        .media_type
+        .clone()
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| declared.to_string());
+    if !mime_type.starts_with("image/") || encoding != "base64" {
+        let kind = if mime_type.is_empty() {
+            "data".to_string()
+        } else {
+            format!("{mime_type} data")
+        };
+        return Err(AcpError::UnsupportedPrompt(kind));
+    }
+    if !accepts.image {
+        return Err(AcpError::CapabilityMissing("images in a prompt"));
+    }
+    Ok(ContentBlock::Image {
+        data: payload.to_string(),
+        mime_type,
+    })
 }
 
 #[async_trait]
@@ -523,5 +600,81 @@ impl SupportsAgentRun for AcpAgent {
 
     fn description(&self) -> Option<&str> {
         self.inner.description.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_framework_core::types::{FunctionCallContent, UriContent};
+
+    fn takes_images() -> PromptCapabilities {
+        serde_json::from_value(json!({"image": true})).unwrap()
+    }
+
+    #[test]
+    fn a_prompt_carries_images_and_links_after_its_text() {
+        let message = Message::with_contents(
+            Role::user(),
+            vec![
+                Content::text("compare these"),
+                Content::Data(DataContent::from_bytes(b"png", "image/png")),
+                Content::Uri(UriContent {
+                    uri: "file:///work/spec.md".into(),
+                    media_type: "text/markdown".into(),
+                }),
+            ],
+        );
+        let blocks = prompt_blocks(&[message], &takes_images()).unwrap();
+        assert_eq!(blocks.len(), 3, "{blocks:?}");
+        assert_eq!(blocks[0], ContentBlock::text("compare these"));
+        assert!(
+            matches!(&blocks[1], ContentBlock::Image { mime_type, data } if mime_type == "image/png" && data == "cG5n"),
+            "{blocks:?}"
+        );
+        assert!(
+            matches!(&blocks[2], ContentBlock::ResourceLink { uri, name, mime_type }
+                if uri == "file:///work/spec.md" && name == "spec.md"
+                    && mime_type.as_deref() == Some("text/markdown")),
+            "{blocks:?}"
+        );
+    }
+
+    #[test]
+    fn what_cannot_be_sent_is_refused_not_dropped() {
+        let image = Message::with_contents(
+            Role::user(),
+            vec![Content::Data(DataContent::from_bytes(b"png", "image/png"))],
+        );
+        let refused = prompt_blocks(&[image], &PromptCapabilities::default()).unwrap_err();
+        assert!(
+            matches!(refused, AcpError::CapabilityMissing(_)),
+            "{refused}"
+        );
+
+        let pdf = Message::with_contents(
+            Role::user(),
+            vec![Content::Data(DataContent::from_bytes(
+                b"%PDF",
+                "application/pdf",
+            ))],
+        );
+        let refused = prompt_blocks(&[pdf], &takes_images()).unwrap_err();
+        assert!(
+            matches!(&refused, AcpError::UnsupportedPrompt(kind) if kind.contains("application/pdf")),
+            "{refused}"
+        );
+
+        let call = Message::with_contents(
+            Role::assistant(),
+            vec![Content::FunctionCall(FunctionCallContent::new(
+                "c1", "lookup", None,
+            ))],
+        );
+        let refused = prompt_blocks(&[Message::user("go on"), call], &takes_images()).unwrap_err();
+        assert!(
+            matches!(refused, AcpError::UnsupportedPrompt(_)),
+            "{refused}"
+        );
     }
 }
