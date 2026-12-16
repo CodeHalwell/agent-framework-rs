@@ -1409,6 +1409,58 @@ async fn repeated_answers_do_not_reach_the_provider() {
 }
 
 #[tokio::test]
+async fn copies_of_a_pending_answer_run_the_call_at_most_once() {
+    // A client sends its answer twice and nothing has settled either copy.
+    // The call runs once and gets one result; where the copies disagree it
+    // does not run, and the result is the refusal.
+    let counter = Arc::new(Mutex::new(0));
+    let looping = FunctionInvokingChatClient::new(MockClient::new(vec![secret_call()]));
+    let options = ChatOptions::new().with_tool(approval_tool(counter.clone()));
+    let (paused, request) = paused_secret_turn(&looping, &options).await;
+    let answer = |approved| {
+        Message::with_contents(
+            Role::user(),
+            vec![Content::FunctionApprovalResponse(
+                request.create_response(approved),
+            )],
+        )
+    };
+    for (answers, runs) in [([true, true], 1), ([true, false], 0), ([false, true], 0)] {
+        *counter.lock().unwrap() = 0;
+        let mut history = paused.clone();
+        history.extend(answers.map(answer));
+        let inner = MockClient::new(vec![ChatResponse::from_text("ok")]);
+        let seen = inner.seen.clone();
+        FunctionInvokingChatClient::new(inner)
+            .get_response(history, options.clone())
+            .await
+            .unwrap();
+        assert_eq!(*counter.lock().unwrap(), runs, "{answers:?}");
+        let sent = seen.lock().unwrap().last().cloned().unwrap();
+        let contents: Vec<&Content> = sent.iter().flat_map(|m| m.contents.iter()).collect();
+        assert!(
+            !contents
+                .iter()
+                .any(|c| matches!(c, Content::FunctionApprovalResponse(_))),
+            "an answer reached the provider: {sent:?}"
+        );
+        let results: Vec<&FunctionResultContent> = contents
+            .iter()
+            .filter_map(|c| match c {
+                Content::FunctionResult(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 1, "{answers:?}: {sent:?}");
+        assert_eq!(
+            results[0].result == Some(json!("42")),
+            runs == 1,
+            "{answers:?}: {sent:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_completed_hosted_mcp_approval_is_not_replayed_locally() {
     // #43: a hosted MCP approval whose call already ran on the service must
     // not run a local tool of the same name on a later turn.
