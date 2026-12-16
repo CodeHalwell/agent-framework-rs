@@ -68,8 +68,8 @@ jobs:
 
       - name: Gated crates without experimental features
         run: |
-          cargo check --all-targets -p agent-framework-core -p agent-framework-cosmos -p agent-framework-azure-ai-search -p agent-framework-declarative
-          cargo test --doc -p agent-framework-core -p agent-framework-cosmos -p agent-framework-azure-ai-search -p agent-framework-declarative
+          cargo check --all-targets -p agent-framework-core -p agent-framework-cosmos -p agent-framework-azure-ai-search -p agent-framework-declarative -p agent-framework-learning
+          cargo test --doc -p agent-framework-core -p agent-framework-cosmos -p agent-framework-azure-ai-search -p agent-framework-declarative -p agent-framework-learning
           # The umbrella with every stable integration but no experimental one.
           cargo check --all-targets -p agent-framework --features full
 

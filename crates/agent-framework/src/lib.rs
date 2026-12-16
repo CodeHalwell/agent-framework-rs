@@ -39,6 +39,11 @@
 //! | `copilotstudio` | [`agent_framework_copilotstudio`] — Copilot Studio agents | no |
 //! | `purview` | [`agent_framework_purview`] — Purview compliance middleware | no |
 //! | `tools` | [`agent_framework_tools`] — built-in tools: local and Docker shell (re-exported as `builtin_tools`) | no |
+//! | `sandbox` | [`agent_framework_sandbox`] — owned agent processes, and a shutdown that leaves none of their helpers behind | no |
+//! | `acp` | [`agent_framework_acp`] — coding agents over the Agent Client Protocol (Codex, Claude Code, Copilot, Gemini CLI, Antigravity) on their own sign-in | no |
+//! | `router` | [`agent_framework_router`] — model routing with policy filters, pins, ranking, bounded exploration and a run journal | no |
+//! | `learning` | [`agent_framework_learning`] — verification results and ratings as routing scores, and versioned model guidance | no |
+//! | `code` | [`agent_framework_code`] — a host-supplied code-intelligence interface and its agent tools | no |
 //!
 //! `full` enables every stable integration above. APIs upstream still marks
 //! experimental sit behind `experimental-*` features with no semver promise:
@@ -188,6 +193,27 @@ pub use agent_framework_purview as purview;
 #[cfg(feature = "tools")]
 pub use agent_framework_tools as builtin_tools;
 
+/// Execution boundaries for agent processes (enable the `sandbox` feature).
+#[cfg(feature = "sandbox")]
+pub use agent_framework_sandbox as sandbox;
+
+/// Coding agents over the Agent Client Protocol (enable the `acp` feature).
+#[cfg(feature = "acp")]
+pub use agent_framework_acp as acp;
+
+/// Model routing (enable the `router` feature).
+#[cfg(feature = "router")]
+pub use agent_framework_router as router;
+
+/// Feedback-driven routing scores and model guidance (enable the `learning`
+/// feature).
+#[cfg(feature = "learning")]
+pub use agent_framework_learning as learning;
+
+/// Code intelligence for agents (enable the `code` feature).
+#[cfg(feature = "code")]
+pub use agent_framework_code as code;
+
 /// Commonly used imports for building agents and workflows.
 pub mod prelude {
     pub use agent_framework_core::prelude::*;
@@ -233,6 +259,9 @@ pub mod prelude {
 
     #[cfg(feature = "a2a")]
     pub use agent_framework_a2a::{A2AAgent, A2AClient};
+
+    #[cfg(feature = "acp")]
+    pub use agent_framework_acp::{AcpAgent, AcpClient, AgentCommand, SessionConfig};
 
     #[cfg(feature = "experimental-declarative-agents")]
     pub use agent_framework_declarative::DeclarativeLoader;

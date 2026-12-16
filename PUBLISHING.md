@@ -25,8 +25,10 @@ the order does not matter:
    `agent-framework-claude`, `agent-framework-declarative`, `agent-framework-duckdb`, `agent-framework-mongodb`, `agent-framework-sql-server`, `agent-framework-gemini`,
    `agent-framework-hosting`, `agent-framework-mcp`, `agent-framework-mem0`,
    `agent-framework-openai`, `agent-framework-purview`,
-   `agent-framework-postgres`, `agent-framework-qdrant`, `agent-framework-redis`, `agent-framework-tools`
-3. **Tier 2** — `agent-framework-azure`, `agent-framework-foundry-local`,
+   `agent-framework-postgres`, `agent-framework-qdrant`, `agent-framework-redis`, `agent-framework-tools`,
+   `agent-framework-code`, `agent-framework-router`, `agent-framework-sandbox`
+3. **Tier 2** — `agent-framework-acp` (needs `sandbox`), `agent-framework-learning` (needs `router`),
+   `agent-framework-azure`, `agent-framework-foundry-local`,
    `agent-framework-github-copilot`, `agent-framework-mistral`,
    `agent-framework-ollama` (need `openai`), `agent-framework-azure-documentdb` (needs `mongodb`),
    `agent-framework-hosting-mcp` (needs `mcp`)
@@ -39,10 +41,10 @@ the order does not matter:
 # One tier at a time; crates.io indexing is fast but not instant, so give
 # each tier a moment before publishing the next.
 cargo publish -p agent-framework-core
-for c in a2a bedrock claude copilotstudio declarative duckdb gemini hosting mcp mem0 mongodb openai postgres purview qdrant redis sql-server tools; do
+for c in a2a bedrock claude code copilotstudio declarative duckdb gemini hosting mcp mem0 mongodb openai postgres purview qdrant redis router sandbox sql-server tools; do
   cargo publish -p agent-framework-$c
 done
-for c in azure azure-documentdb foundry-local github-copilot hosting-mcp mistral ollama; do
+for c in acp azure azure-documentdb foundry-local github-copilot hosting-mcp learning mistral ollama; do
   cargo publish -p agent-framework-$c
 done
 for c in anthropic azure-ai-search cohere cosmos foundry foundry-hosting; do
@@ -57,7 +59,9 @@ cargo publish -p agent-framework
   all 22 `agent-framework*` names in this workspace returned 404 (not
   registered). `agent-framework-tools` was added later and returned 404 on
   2026-10-09; `agent-framework-cohere` and `agent-framework-hosting-mcp`
-  returned 404 on 2026-12-07.
+  returned 404 on 2026-12-07; `agent-framework-sandbox`, `agent-framework-acp`,
+  `agent-framework-router`, `agent-framework-learning` and
+  `agent-framework-code` returned 404 on 2026-12-15.
   Re-check just before publishing (`https://crates.io/api/v1/crates/<name>`
   with a User-Agent header); names are first-come-first-served.
 - **Trademark note.** This is an independent port, not affiliated with or
@@ -72,7 +76,7 @@ cargo publish -p agent-framework
 Releases are **automated on merge to `main`**
 (`.github/workflows/release.yml`): when `main`'s `[workspace.package]
 version` has no `v<version>` tag yet, the workflow verifies the merge
-commit (build/test/clippy/fmt/doc/examples), publishes all 33 crates tier
+commit (build/test/clippy/fmt/doc/examples), publishes all 38 crates tier
 by tier using the `CRATES_TOKEN` secret, then pushes the tag and creates
 the GitHub Release with that version's `CHANGELOG.md` section as notes.
 Publishing comes before tagging so a failed publish does not burn the

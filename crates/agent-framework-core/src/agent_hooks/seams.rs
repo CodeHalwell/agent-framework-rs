@@ -899,12 +899,13 @@ struct ToolPreMiddleware {
 }
 
 /// The model's call id for an invocation (a fresh one when it has none).
+///
+/// Read from the context's crate-private record, never from the public
+/// `metadata["call_id"]`: middleware between the halves may rewrite or
+/// remove that key, and the two records must bracket the same call (§3.1).
 fn invocation_call_id(ctx: &FunctionInvocationContext) -> String {
-    ctx.metadata
-        .get("call_id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
+    ctx.call_id
+        .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string())
 }
 
@@ -939,6 +940,9 @@ impl Middleware<FunctionInvocationContext> for ToolPostMiddleware {
         let state = current_state(&self.config, "function")?;
         let call_id = invocation_call_id(&ctx);
         // The inner half reports the same id even when the model gave none.
+        // The metadata copy is for middleware to read; the halves use the
+        // private one.
+        ctx.call_id = Some(call_id.clone());
         ctx.metadata
             .insert("call_id".into(), Value::String(call_id.clone()));
         let token = uuid::Uuid::new_v4().simple().to_string();
@@ -1055,7 +1059,13 @@ impl Middleware<FunctionInvocationContext> for ToolPreMiddleware {
                 )));
             }
         };
-        let call_id = invocation_call_id(&ctx);
+        // The outer half fixed the id; a context rebuilt by middleware in
+        // between has lost it, which leaves the call unbracketed.
+        let Some(call_id) = ctx.call_id.clone() else {
+            return Err(state.halt(Halt::Failure(
+                "agent-hooks: tool invocation lost the model's call id".into(),
+            )));
+        };
         // Judge the tool whose executor actually runs: the loop fixed it
         // when it selected the definition, and `function_name` is only a
         // mutable label middleware may have rewritten.

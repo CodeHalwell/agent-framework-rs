@@ -20,7 +20,7 @@ Reopening an item means changing this file in the same PR that ports it.
 | **ChatKit** (`chatkit`) | An adapter for OpenAI's ChatKit frontend protocol, which has no Rust server or client ecosystem to serve. |
 | **DevUI frontend** | The bundled web UI is a TypeScript app. `agent-framework-hosting` serves the DevUI entity and Responses routes plus its security middleware; the UI-only routes need the frontend's contract and are not ported. |
 | **Telegram hosting** (`hosting-telegram`) | Alpha helpers converting one chat platform's update JSON to and from run values. Outside a framework port's remit. |
-| **Sandboxed code execution** (`hyperlight`, `monty`, .NET `LocalCodeAct`) | Each wraps a specific sandbox runtime (Hyperlight micro-VMs, the Monty Python interpreter, a local process). There is no Rust binding to the first two worth pinning to, and they change upstream frequently. |
+| **Sandboxed code execution** (`hyperlight`, `monty`, .NET `LocalCodeAct`) | Each wraps a specific sandbox runtime (Hyperlight micro-VMs, the Monty Python interpreter, a local process). There is no Rust binding to the first two worth pinning to, and they change upstream frequently. `agent-framework-sandbox` is not one of these: it owns and reaps the processes a host launches (coding agents over ACP, chiefly) behind a pluggable `ExecutionBoundary`, and isolates nothing itself. A host that wants isolation supplies its own boundary. |
 | **TypeSafe AI** (`typesafe`) | An alpha chat-client adapter for one vendor's structured-decision models, which return scores rather than chat text. Niche, and outside the general provider set. |
 | **Lab** (`lab`) | Upstream's own incubator for unstable ideas, not a supported surface. |
 | **Azure AI Search agentic / Knowledge Base mode** | The connector implements semantic and vector retrieval (including scoped filters). The agentic mode is where upstream moves fastest on this connector and is a documented boundary, not a defect. |
@@ -166,4 +166,7 @@ from the roadmap, not from this file.
   #10090, #10149, #10121) therefore have nowhere to land here, and drift
   passes should cite this entry rather than queue them. First identified by
   the unmerged 2026-11-09 pass; recorded here as open rather than excluded,
-  since ruling a surface out permanently is the maintainer's call.
+  since ruling a surface out permanently is the maintainer's call. Since
+  0.18.0 the Copilot CLI can also be driven as a coding agent over the Agent
+  Client Protocol (`agent_framework_acp::providers::COPILOT`, `copilot
+  --acp`). That is ACP, not the session protocol, so this entry stays open.

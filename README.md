@@ -14,6 +14,10 @@ Rust applications an async runtime for model calls, tool use, and orchestration.
   combines their findings, and pauses for a person to review the result.
 - **An agent service** that streams responses over HTTP. Connect to providers
   such as OpenAI, Azure OpenAI, and Anthropic, or run models locally through Ollama.
+- **A coding-agent router** that hands repair work to Codex, Claude Code,
+  Copilot or Gemini over the Agent Client Protocol on the subscriptions you
+  already have, checks each patch independently, and learns which model suits
+  which task.
 
 ## Quick start
 
@@ -22,7 +26,7 @@ Use Rust 1.88 or newer. This example uses OpenAI, which is enabled by default.
 ```sh
 cargo new hello-agent
 cd hello-agent
-cargo add agent-framework@0.17
+cargo add agent-framework@0.18
 cargo add tokio@1 --features macros,rt-multi-thread
 ```
 
@@ -60,6 +64,7 @@ cargo run -p agent-framework-examples --example fan_out_fan_in
 
 - [Add a tool](examples/agents/tools.rs) or [require approval for a tool call](examples/agents/approvals.rs).
 - [Save and resume a workflow](examples/workflows/checkpoint_resume_fanin.rs).
+- [Route coding tasks to signed-in agents over ACP](examples/coding/acp_coding_router.rs), offline.
 - [Browse all examples](examples/README.md) to find model providers, orchestration patterns, hosting, and storage.
 
 ## Reference
