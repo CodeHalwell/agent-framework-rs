@@ -34,8 +34,12 @@ agents.
   not reused, cancelling a turn answers a pending request as cancelled (and
   any that arrive before the next prompt), and
   a tool call that has already finished is never put to the host again,
-  including when the agent replays history after `session/load` (each
-  answer is recorded with its `DecisionSource`). A turn dropped before it
+  including when the agent replays history after `session/load`, or when a
+  later run resumes the session (`AcpAgent` keeps finished calls in the
+  framework session's state; hosts using `AcpClient` directly can carry
+  them with `AcpSession::finished_calls` and
+  `AcpClient::remember_finished_calls`). Each answer is recorded with its
+  `DecisionSource`. A turn dropped before it
   ends is cancelled, and the session takes no new prompt or selection until
   the agent has answered the old one; a selection let go of holds the
   session until the agent answers it. Timeouts cover sending as well as waiting, and

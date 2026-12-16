@@ -13,7 +13,11 @@
 //! `code`. Every prompt streams a thought and a message, announces one
 //! `edit` tool call on `notes.txt` in the session's working directory, asks
 //! permission for it, appends the prompt to the file if allowed, and ends
-//! the turn. Scenarios change that, and combine:
+//! the turn. Like a real agent, it keeps its sessions on disk: each call it
+//! completes is noted in `.af-fake-session-<id>` in the session's
+//! directory, and `session/resume` in a later process reads them back. Call
+//! ids carry the process id, so they are not reused across processes.
+//! Scenarios change that, and combine:
 //!
 //! - `auth-required` — `session/new` fails with `auth_required` (-32000).
 //! - `legacy-models` — models and modes in the older `models` / `modes`
@@ -81,6 +85,11 @@ type Reply = Result<Value, (i64, String)>;
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Where a session's completed calls are kept between processes.
+fn session_file(cwd: &std::path::Path, session_id: &str) -> PathBuf {
+    cwd.join(format!(".af-fake-session-{session_id}"))
 }
 
 fn text(text: impl Into<String>) -> Value {
@@ -278,7 +287,17 @@ impl Agent {
                 }
                 Ok(setup)
             }
-            "session/resume" => Ok(self.open(&session_id, &params)),
+            "session/resume" => {
+                let setup = self.open(&session_id, &params);
+                if let Some(session) = lock(&self.sessions).get_mut(&session_id) {
+                    let kept = std::fs::read_to_string(session_file(&session.cwd, &session_id))
+                        .unwrap_or_default();
+                    session
+                        .completed
+                        .extend(kept.lines().filter(|l| !l.is_empty()).map(str::to_string));
+                }
+                Ok(setup)
+            }
             "session/set_config_option" => {
                 let config = params
                     .get("configId")
@@ -388,7 +407,7 @@ impl Agent {
         }
         let notes = cwd.join("notes.txt");
         let path = notes.display().to_string();
-        let call = self.name("call");
+        let call = self.name(&format!("call-{}", std::process::id()));
         self.update(
             session_id,
             json!({
@@ -445,6 +464,10 @@ impl Agent {
             })).await;
             if let Some(session) = lock(&self.sessions).get_mut(session_id) {
                 session.completed.push(call.clone());
+                let file = session_file(&session.cwd, session_id);
+                let mut kept = std::fs::read_to_string(&file).unwrap_or_default();
+                kept.push_str(&format!("{call}\n"));
+                let _ = std::fs::write(file, kept);
             }
             self.update(session_id, json!({"sessionUpdate": "agent_message_chunk", "content": text(" Edited notes.txt."), "messageId": message})).await;
         } else {

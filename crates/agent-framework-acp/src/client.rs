@@ -270,16 +270,25 @@ impl AcpClientBuilder {
                 rpc.wait_closed(self.timeouts.drain).await;
                 let report = process.shutdown(&self.timeouts.shutdown).await;
                 tracing::debug!(target: "agent_framework::acp", ?report, "stopped an agent that failed to initialize");
+                let stderr = rpc.stderr_tail();
                 return Err(match error {
-                    AcpError::ConnectionClosed { .. } | AcpError::Timeout(_) => {
-                        let stderr = rpc.stderr_tail();
-                        if stderr.is_empty() {
-                            error
-                        } else {
-                            AcpError::ConnectionClosed { stderr }
-                        }
+                    // What the agent wrote before it went, to the end.
+                    AcpError::ConnectionClosed { .. } if !stderr.is_empty() => {
+                        AcpError::ConnectionClosed { stderr }
                     }
-                    other => other,
+                    // A deadline stays a deadline: the agent may still have
+                    // been starting.
+                    other => {
+                        if !stderr.is_empty() {
+                            tracing::warn!(
+                                target: "agent_framework::acp",
+                                error = %other,
+                                stderr = %stderr,
+                                "the agent did not initialize"
+                            );
+                        }
+                        other
+                    }
                 });
             }
         };
@@ -359,6 +368,24 @@ impl ClientInner {
 }
 
 impl AcpClient {
+    /// Treat `calls` of `session_id` as finished: for a session resumed on
+    /// this connection that finished them on an earlier one. A permission
+    /// request for any of them is then refused without asking, as for a
+    /// call finished on this connection; resuming does not replay history,
+    /// so without this the agent's own word is all there is. Read them from
+    /// the earlier session with [`AcpSession::finished_calls`].
+    ///
+    /// [`AcpSession::finished_calls`]: crate::AcpSession::finished_calls
+    pub fn remember_finished_calls<I, S>(&self, session_id: &str, calls: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.inner
+            .broker
+            .remember_finished(session_id, calls.into_iter().map(Into::into));
+    }
+
     /// Start building a client for `command`.
     pub fn builder(command: AgentCommand) -> AcpClientBuilder {
         AcpClientBuilder {

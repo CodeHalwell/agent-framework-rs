@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use agent_framework_core::agent::{AgentRunOptions, AgentRunStream, SupportsAgentRun};
 use agent_framework_core::error::Result;
-use agent_framework_core::session::AgentSession;
+use agent_framework_core::session::{AgentSession, SessionState};
 use agent_framework_core::types::{
     AgentResponse, AgentResponseUpdate, Content, DataContent, FinishReason, Message, Role,
     TextReasoningContent, UsageContent, UsageDetails,
@@ -45,6 +45,44 @@ pub mod record_keys {
     pub const SHUTDOWN: &str = "acp.shutdown";
 }
 
+/// Keys the adapter keeps in an [`AgentSession`]'s state between runs.
+pub mod state_keys {
+    /// The tool calls each ACP session has finished, as an object from
+    /// session id to a list of call ids. A run that resumes the session
+    /// refuses permission for them without asking, as the run that saw
+    /// them finish would: resuming does not replay history.
+    pub const FINISHED_CALLS: &str = "acp.finished_calls";
+}
+
+/// The calls the session's state says `session_id` has finished.
+fn finished_calls(state: &SessionState, session_id: &str) -> Vec<String> {
+    state
+        .get(state_keys::FINISHED_CALLS)
+        .and_then(|all| all.get(session_id).cloned())
+        .and_then(|calls| serde_json::from_value(calls).ok())
+        .unwrap_or_default()
+}
+
+/// Add what `client` saw finish to the session's state.
+fn keep_finished_calls(state: &SessionState, client: &AcpClient) {
+    let seen = client.inner.broker.all_finished_calls();
+    if seen.is_empty() {
+        return;
+    }
+    let mut all = match state.get(state_keys::FINISHED_CALLS) {
+        Some(Value::Object(all)) => all,
+        _ => serde_json::Map::new(),
+    };
+    for (session_id, calls) in seen {
+        let mut kept = finished_calls(state, &session_id);
+        kept.extend(calls);
+        kept.sort();
+        kept.dedup();
+        all.insert(session_id, json!(kept));
+    }
+    state.insert(state_keys::FINISHED_CALLS, Value::Object(all));
+}
+
 /// Runs a prompt through an ACP agent such as Codex or Claude Code.
 ///
 /// Each run starts the agent through the configured
@@ -53,7 +91,9 @@ pub mod record_keys {
 /// `session/load`), selects the exact model asked for, streams the turn,
 /// and shuts the agent down — closing the session, draining its last
 /// events and stopping every process it started — whether the run
-/// succeeds, fails or is dropped.
+/// succeeds, fails or is dropped. The tool calls a session finished are
+/// kept in the framework session's state ([`state_keys::FINISHED_CALLS`]),
+/// so a later run that resumes it never puts them to the host again.
 ///
 /// Agent messages stream as text, thoughts as reasoning. Tool calls are
 /// the agent's own and are not represented as function calls; use
@@ -241,6 +281,7 @@ impl AcpAgent {
         &self,
         messages: &[Message],
         resume: Option<String>,
+        state: Option<SessionState>,
         options: AgentRunOptions,
     ) -> mpsc::UnboundedReceiver<Result<AgentResponseUpdate>> {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -259,6 +300,10 @@ impl AcpAgent {
                     return;
                 }
             };
+            // What earlier runs saw finish stays finished.
+            if let (Some(state), Some(id)) = (&state, &resume) {
+                client.remember_finished_calls(id, finished_calls(state, id));
+            }
             // The run lives as long as its receiver; when the caller drops
             // it, the drive future is dropped (cancelling the turn) and the
             // shutdown below still runs.
@@ -267,6 +312,9 @@ impl AcpAgent {
                 result = agent.drive(&client, &messages, resume, model, &tx) => Some(result),
                 () = closed.closed() => None,
             };
+            if let Some(state) = &state {
+                keep_finished_calls(state, &client);
+            }
             let report = client.shutdown().await;
             match driven {
                 Some(Ok(mut last)) => {
@@ -548,7 +596,8 @@ impl SupportsAgentRun for AcpAgent {
         let resume = session
             .as_ref()
             .and_then(|s| s.service_session_id().map(str::to_string));
-        let mut rx = self.start(&messages, resume, options);
+        let state = session.as_ref().map(|s| s.state.clone());
+        let mut rx = self.start(&messages, resume, state, options);
         let mut updates = Vec::new();
         while let Some(update) = rx.recv().await {
             updates.push(update?);
@@ -577,7 +626,8 @@ impl SupportsAgentRun for AcpAgent {
         let resume = session
             .as_ref()
             .and_then(|s| s.service_session_id().map(str::to_string));
-        let mut rx = self.start(&messages, resume, options.unwrap_or_default());
+        let state = session.as_ref().map(|s| s.state.clone());
+        let mut rx = self.start(&messages, resume, state, options.unwrap_or_default());
         let author = self.inner.name.clone();
         Ok(futures::stream::poll_fn(move |cx| rx.poll_recv(cx))
             .map(move |item| {

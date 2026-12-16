@@ -100,7 +100,9 @@ mod rpc;
 pub mod schema;
 mod session;
 
-pub use agent::{format_prompt, record_keys, AcpAgent, AcpAgentBuilder, AGENT_PROVIDER_NAME};
+pub use agent::{
+    format_prompt, record_keys, state_keys, AcpAgent, AcpAgentBuilder, AGENT_PROVIDER_NAME,
+};
 pub use client::{AcpClient, AcpClientBuilder, AgentCommand, ClientShutdownReport, Timeouts};
 pub use error::{AcpError, Result, RpcError, SelectionKind};
 pub use fs::{FileSystemAccess, RootedFileSystem};

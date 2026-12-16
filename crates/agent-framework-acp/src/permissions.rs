@@ -382,6 +382,46 @@ impl PermissionBroker {
         lock(&self.session(session_id).ledger).cancelled = false;
     }
 
+    /// The calls of `session_id` the agent has reported finished, sorted.
+    pub fn finished_calls(&self, session_id: &str) -> Vec<String> {
+        let sessions = lock(&self.sessions);
+        let Some(session) = sessions.get(session_id) else {
+            return Vec::new();
+        };
+        let mut calls: Vec<String> = lock(&session.ledger)
+            .status
+            .iter()
+            .filter(|(_, status)| status.is_terminal())
+            .map(|(call, _)| call.clone())
+            .collect();
+        calls.sort();
+        calls
+    }
+
+    /// Every session seen, with the calls the agent reported finished in
+    /// it.
+    pub fn all_finished_calls(&self) -> Vec<(String, Vec<String>)> {
+        let ids: Vec<String> = lock(&self.sessions).keys().cloned().collect();
+        ids.into_iter()
+            .map(|id| {
+                let calls = self.finished_calls(&id);
+                (id, calls)
+            })
+            .filter(|(_, calls)| !calls.is_empty())
+            .collect()
+    }
+
+    /// Treat `calls` of `session_id` as finished, as if the agent had
+    /// reported them so: for calls that finished on an earlier connection.
+    pub fn remember_finished(&self, session_id: &str, calls: impl IntoIterator<Item = String>) {
+        let session = self.session(session_id);
+        let mut ledger = lock(&session.ledger);
+        for call in calls {
+            ledger.note_status(&call, Some(ToolCallStatus::Completed));
+            ledger.known.remove(&call);
+        }
+    }
+
     /// The answered requests for a session, in order.
     pub fn log(&self, session_id: &str) -> Vec<PermissionRecord> {
         let session = self.session(session_id);
@@ -903,6 +943,30 @@ mod tests {
         let reply = broker.request(request("c2")).await.unwrap();
         assert!(cancelled(&reply), "{reply}");
         assert_eq!(handler.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn calls_finished_on_an_earlier_connection_are_refused_without_asking() {
+        let handler = Arc::new(Counting(AtomicUsize::new(0), PermissionDecision::AllowOnce));
+        let earlier = PermissionBroker::new(handler.clone());
+        earlier.observe(
+            "s",
+            &SessionUpdate::from_value(
+                json!({"sessionUpdate": "tool_call", "toolCallId": "c1", "status": "completed"}),
+            ),
+        );
+        assert_eq!(earlier.finished_calls("s"), vec!["c1".to_string()]);
+        assert_eq!(
+            earlier.all_finished_calls(),
+            vec![("s".to_string(), vec!["c1".to_string()])]
+        );
+        // A later connection resumes the session without replaying it.
+        let later = PermissionBroker::new(handler.clone());
+        later.remember_finished("s", earlier.finished_calls("s"));
+        let reply = later.request(request("c1")).await.unwrap();
+        assert_eq!(selected(&reply), Some("no"));
+        assert_eq!(handler.0.load(Ordering::SeqCst), 0);
+        assert_eq!(later.log("s")[0].source, DecisionSource::Finished);
     }
 
     fn request_for(call: &str, path: &str) -> Value {

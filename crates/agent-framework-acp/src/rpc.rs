@@ -473,3 +473,44 @@ impl ReaderState {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Ignore;
+
+    impl Dispatcher for Ignore {
+        fn notification(&self, _method: &str, _params: Value) {}
+
+        fn request(
+            &self,
+            method: &str,
+            _params: Value,
+        ) -> BoxFuture<'static, Result<Value, RpcError>> {
+            let error = RpcError::method_not_found(method);
+            Box::pin(async move { Err(error) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_let_go_of_while_waiting_is_no_longer_waited_for() {
+        // An agent that reads what it is sent and never answers.
+        let (stdin, _agent_reads) = tokio::io::duplex(64 * 1024);
+        let (_agent_writes, stdout) = tokio::io::duplex(64 * 1024);
+        let rpc = RpcConnection::start(Box::pin(stdin), Box::pin(stdout), None, Arc::new(Ignore));
+        let mut asked = Box::pin(rpc.request("session/set_model", json!({}), None));
+        assert!(futures::poll!(&mut asked).is_pending());
+        assert_eq!(lock(&rpc.pending).len(), 1, "sent, and waiting");
+        drop(asked);
+        assert!(lock(&rpc.pending).is_empty());
+        // So is a response taken from `send_request` and then dropped.
+        let pending = rpc
+            .send_request("session/set_model", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(lock(&rpc.pending).len(), 1);
+        drop(pending);
+        assert!(lock(&rpc.pending).is_empty());
+    }
+}

@@ -578,6 +578,14 @@ impl AcpSession {
         lock(&self.shared.state).selection(kind).clone()
     }
 
+    /// The tool calls the agent has reported finished in this session, on
+    /// this connection or remembered from an earlier one, sorted. Kept by
+    /// a host that resumes the session later (see
+    /// [`AcpClient::remember_finished_calls`]).
+    pub fn finished_calls(&self) -> Vec<String> {
+        self.client.inner.broker.finished_calls(&self.shared.id)
+    }
+
     /// Every permission request answered in this session, in order.
     pub fn permission_log(&self) -> Vec<PermissionRecord> {
         self.client.inner.broker.log(&self.shared.id)

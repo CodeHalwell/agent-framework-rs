@@ -1460,3 +1460,78 @@ async fn closing_without_session_close_cancels_the_turn_and_keeps_the_id_until_i
         .unwrap();
     assert!(client.shutdown().await.is_clean());
 }
+
+fn shell(script: &str) -> AgentCommand {
+    AgentCommand::new("sh").args(["-c", script])
+}
+
+#[tokio::test]
+async fn an_agent_that_exits_at_start_is_reported_with_what_it_wrote() {
+    let failed = AcpClient::builder(shell("echo 'not signed in' >&2; exit 3"))
+        .timeouts(quick())
+        .connect()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&failed, AcpError::ConnectionClosed { stderr } if stderr.contains("not signed in")),
+        "{failed:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_too_slow_to_initialize_times_out_rather_than_closing() {
+    let failed = AcpClient::builder(shell("echo 'still loading' >&2; exec sleep 30"))
+        .timeouts(Timeouts {
+            initialize: Duration::from_millis(300),
+            ..quick()
+        })
+        .connect()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&failed, AcpError::Timeout(method) if method == "initialize"),
+        "{failed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_run_never_puts_an_earlier_runs_finished_call_to_the_host() {
+    let dir = workspace("agent-resume-ledger");
+    let host = Host::new(PermissionDecision::AllowOnce);
+    let agent = AcpAgent::builder(fake(&["replay-bug"]))
+        .cwd(&dir)
+        .permission_handler(host.clone())
+        .timeouts(quick())
+        .build();
+    let mut session = agent.create_session();
+    agent
+        .run(vec![Message::user("first")], Some(&mut session))
+        .await
+        .unwrap();
+    assert_eq!(host.prompts(), 1);
+    let id = session.service_session_id().unwrap().to_string();
+    let kept = session
+        .state
+        .get(agent_framework_acp::state_keys::FINISHED_CALLS)
+        .unwrap();
+    assert_eq!(kept[&id].as_array().map(Vec::len), Some(1), "{kept}");
+
+    // The next run is a new process that resumes the session, with no
+    // history replayed, and re-asks about the call the first run finished.
+    let again = agent
+        .run(vec![Message::user("second")], Some(&mut session))
+        .await
+        .unwrap();
+    assert!(
+        again.text().contains("[re-asked call-") && again.text().contains(": reject]"),
+        "{}",
+        again.text()
+    );
+    assert_eq!(host.prompts(), 2, "only the new call reached the host");
+    assert_eq!(notes(&dir), "first\nsecond\n");
+    let kept = session
+        .state
+        .get(agent_framework_acp::state_keys::FINISHED_CALLS)
+        .unwrap();
+    assert_eq!(kept[&id].as_array().map(Vec::len), Some(2), "{kept}");
+}
