@@ -7,6 +7,17 @@ may break APIs).
 
 ## [Unreleased]
 
+## [0.18.1] — 2026-12-16
+
+### Fixed
+
+- Copies of one approval answer that are all still pending no longer run
+  the call once each. One copy is acted on: a refusal if any copy refuses,
+  otherwise the first, so a record that disagrees with itself does not run
+  the call. An answer whose request is not in view (where the service
+  keeps the conversation) is matched to its copies by its id and call id,
+  so a result settles every copy, whether it came before or after them.
+
 ## [0.18.0] — 2026-12-15
 
 Subscription coding agents over the Agent Client Protocol, with process

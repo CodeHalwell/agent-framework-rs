@@ -932,6 +932,10 @@ enum Settlement {
     /// A provider-hosted call ran under this approval (#43): the service
     /// acted on it, and local replay must leave it alone.
     Hosted,
+    /// Another copy of the same answer is still pending and is acted on
+    /// instead, so the call runs at most once. It does not answer the
+    /// request: the copy kept does.
+    Duplicate,
 }
 
 /// What [`settled_approval_responses`] found.
@@ -979,6 +983,14 @@ impl Settlements {
 ///   answer was superseded. Only a new request reusing the id can be
 ///   approved again, so an answer repeated after the call ran has nothing
 ///   left to authorize.
+/// * Of several answers to one request that nothing has settled once the
+///   whole history is read, one is kept: a refusal if any copy refuses,
+///   otherwise the first. The rest settle as duplicates, so the call runs at
+///   most once, and a record that disagrees with itself does not run it.
+///
+/// An answer whose request is not in view (the service keeps the
+/// conversation, say) is taken as answering the request its id and call id
+/// name, so its copies settle together as well.
 ///
 /// A settled response must never execute its call again: it stays in session
 /// history after the run that acted on it, and every later run sees it.
@@ -1012,6 +1024,10 @@ fn settled_approval_responses(messages: &[Message]) -> Settlements {
     // it pauses on.
     let mut declared: Vec<(&FunctionCallContent, (usize, usize))> = Vec::new();
     let mut declarations: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    // Occurrences standing in for requests that are not in view, by the id
+    // and call id their answers carry.
+    let mut unseen_requests: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut unseen: HashSet<usize> = HashSet::new();
     /// Settles every answer to `request` that is still pending as `how`, and
     /// returns where they sit. An answer repeated before its occurrence
     /// settled shares that settlement: left pending, it would run the call
@@ -1044,11 +1060,15 @@ fn settled_approval_responses(messages: &[Message]) -> Settlements {
                     if let Some(position) = pending_by_id.remove(req.id.as_str()) {
                         settled.insert(position, Settlement::Superseded);
                         if let Some(&request) = request_of_response.get(&position) {
-                            superseded.insert(request);
-                            superseded_by_call_id
-                                .entry(call_ids[request])
-                                .or_default()
-                                .push_back(request);
+                            // A request never in view has nothing here to
+                            // drop, and no late result to claim.
+                            if !unseen.contains(&request) {
+                                superseded.insert(request);
+                                superseded_by_call_id
+                                    .entry(call_ids[request])
+                                    .or_default()
+                                    .push_back(request);
+                            }
                             settle_answers(
                                 &mut settled,
                                 &request_of_response,
@@ -1091,7 +1111,11 @@ fn settled_approval_responses(messages: &[Message]) -> Settlements {
                     if resp.function_call.call_id.is_empty() {
                         continue;
                     }
-                    let request = latest_request.get(resp.id.as_str()).copied();
+                    let unseen_key = (resp.id.as_str(), resp.function_call.call_id.as_str());
+                    let request = latest_request
+                        .get(resp.id.as_str())
+                        .or_else(|| unseen_requests.get(&unseen_key))
+                        .copied();
                     // This holds after a hosted call too: the service acted
                     // on the answers it was given, never this one, and a
                     // replay must not answer a settled approval again.
@@ -1099,6 +1123,16 @@ fn settled_approval_responses(messages: &[Message]) -> Settlements {
                         settled.insert((m, c), Settlement::Closed);
                         continue;
                     }
+                    let request = request.or_else(|| {
+                        (!resp.id.is_empty()).then(|| {
+                            let occurrence = next_request;
+                            next_request += 1;
+                            call_ids.push(unseen_key.1);
+                            unseen_requests.insert(unseen_key, occurrence);
+                            unseen.insert(occurrence);
+                            occurrence
+                        })
+                    });
                     if let Some(request) = request {
                         request_of_response.insert((m, c), request);
                         if unanswered.get(resp.id.as_str()) == Some(&request) {
@@ -1199,6 +1233,33 @@ fn settled_approval_responses(messages: &[Message]) -> Settlements {
             }
         }
     }
+    // Copies of an answer that nothing settled are pending together, and
+    // acting on each would run the call once per copy. One is kept: a
+    // refusal if any copy refuses, otherwise the first.
+    let mut pending_answers: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    for (&position, &request) in &request_of_response {
+        if !settled.contains_key(&position) {
+            pending_answers.entry(request).or_default().push(position);
+        }
+    }
+    for mut copies in pending_answers
+        .into_values()
+        .filter(|copies| copies.len() > 1)
+    {
+        copies.sort_unstable();
+        let refuses = |&(m, c): &(usize, usize)| {
+            matches!(
+                &messages[m].contents[c],
+                Content::FunctionApprovalResponse(resp) if !resp.approved
+            )
+        };
+        let kept = copies.iter().copied().find(refuses).unwrap_or(copies[0]);
+        for position in copies {
+            if position != kept {
+                settled.insert(position, Settlement::Duplicate);
+            }
+        }
+    }
     for request in &hosted_requests {
         hosted.extend(request_positions.get(request).into_iter().flatten());
     }
@@ -1260,10 +1321,12 @@ pub(crate) fn drop_settled_approval_responses(messages: &mut Vec<Message>) {
         return;
     }
     // The latest settled position for each settled response id: requests
-    // before it with that id are answered. Hosted approvals stay as they are.
+    // before it with that id are answered. Hosted approvals stay as they
+    // are, and a duplicate answers nothing: its request stays for the copy
+    // that is kept.
     let mut settled_ids: HashMap<String, (usize, usize)> = HashMap::new();
     for (&(m, c), &how) in &settlements.responses {
-        if how == Settlement::Hosted {
+        if matches!(how, Settlement::Hosted | Settlement::Duplicate) {
             continue;
         }
         if let Content::FunctionApprovalResponse(resp) = &messages[m].contents[c] {
@@ -3433,6 +3496,100 @@ mod settled_approval_tests {
         assert!(collect_approval_responses(&messages).is_empty());
         drop_settled_approval_responses(&mut messages);
         assert_eq!(messages, hosted_history());
+    }
+
+    fn answer(req: &FunctionApprovalRequestContent, approved: bool) -> Message {
+        msg(
+            Role::user(),
+            Content::FunctionApprovalResponse(req.create_response(approved)),
+        )
+    }
+
+    #[test]
+    fn copies_of_a_pending_answer_are_acted_on_once() {
+        // Nothing has settled either copy, so both are pending. Acting on
+        // each would run the call twice; one is kept, and the request stays
+        // for it.
+        let req = request("a1", "c1");
+        let mut messages = vec![
+            msg(
+                Role::assistant(),
+                Content::FunctionApprovalRequest(req.clone()),
+            ),
+            answer(&req, true),
+            answer(&req, true),
+        ];
+        let pending = collect_approval_responses(&messages);
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].approved);
+        drop_settled_approval_responses(&mut messages);
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(
+            messages[0].contents.as_slice(),
+            [Content::FunctionApprovalRequest(r)] if r.id == "a1"
+        ));
+        assert!(matches!(
+            messages[1].contents.as_slice(),
+            [Content::FunctionApprovalResponse(r)] if r.approved
+        ));
+    }
+
+    #[test]
+    fn copies_of_a_pending_answer_that_disagree_are_a_refusal() {
+        // A record that disagrees with itself must not run the call, in
+        // whichever order the copies came.
+        let req = request("a1", "c1");
+        for order in [[true, false], [false, true]] {
+            let mut messages = vec![msg(
+                Role::assistant(),
+                Content::FunctionApprovalRequest(req.clone()),
+            )];
+            messages.extend(order.map(|approved| answer(&req, approved)));
+            let pending = collect_approval_responses(&messages);
+            assert_eq!(pending.len(), 1, "{order:?}");
+            assert!(!pending[0].approved, "{order:?}");
+            drop_settled_approval_responses(&mut messages);
+            assert!(
+                matches!(
+                    messages[1].contents.as_slice(),
+                    [Content::FunctionApprovalResponse(r)] if !r.approved
+                ),
+                "{order:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn copies_of_an_answer_without_its_request_are_acted_on_once() {
+        // Where the service keeps the conversation, the request is not in
+        // view; the answer's id and call still name one approval.
+        let req = request("a1", "c1");
+        let messages = vec![answer(&req, true), answer(&req, true)];
+        assert_eq!(collect_approval_responses(&messages).len(), 1);
+    }
+
+    #[test]
+    fn an_answer_without_its_request_settles_with_its_result_in_every_copy() {
+        // The result answers the call once, whether a copy came before it
+        // or after.
+        let req = request("a1", "c1");
+        for history in [
+            vec![
+                answer(&req, true),
+                answer(&req, true),
+                msg(Role::tool(), result("c1")),
+            ],
+            vec![
+                answer(&req, true),
+                msg(Role::tool(), result("c1")),
+                answer(&req, true),
+            ],
+        ] {
+            let mut messages = history;
+            assert!(collect_approval_responses(&messages).is_empty());
+            drop_settled_approval_responses(&mut messages);
+            assert_eq!(kinds(&messages), vec!["result"]);
+        }
     }
 
     #[test]
