@@ -71,6 +71,10 @@ bytes = "1"
 tokio-stream = "0.1"
 pin-project-lite = "0.2"
 regex = "1"
+# Advisory file locks, so handles sharing a run journal or learning store
+# take turns. `std::fs::File::lock` would do, but needs Rust 1.89, past our
+# MSRV.
+fd-lock = "4"
 # OTel API only (no SDK/exporter) — see agent-framework-core's `otel-metrics`
 # feature. `opentelemetry_sdk` is a test-only dependency there (in-memory
 # metric reader), pinned here for version consistency should another crate

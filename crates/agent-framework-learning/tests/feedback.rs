@@ -83,6 +83,7 @@ fn a_signal_that_cannot_be_saved_is_not_kept() {
 
     // The store's directory becomes a file, so saving fails, much as a
     // full disk would.
+    let saved = std::fs::read(&path).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::write(&dir, b"").unwrap();
     assert!(store.record_verification(second.clone()).is_err());
@@ -90,11 +91,80 @@ fn a_signal_that_cannot_be_saved_is_not_kept() {
     assert!(store.opt_out("ledger").is_err());
     assert!(!store.is_opted_out("ledger"));
 
-    // Once it can write again, the same signal is new, not a duplicate.
+    // Once the disk is back, with the store as it was, the same signal is
+    // new, not a duplicate.
     std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(&path, saved).unwrap();
     assert_eq!(store.record_verification(second).unwrap(), Recorded::New);
     assert_eq!(LearningStore::open(&path).unwrap().verifications().len(), 2);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn handles_on_one_store_keep_each_others_changes() {
+    let path = scratch("shared");
+    let [r1, r2, r3] = <[Verification; 3]>::try_from(repairs()).unwrap();
+
+    // Both handles read the store before either wrote to it.
+    let mut first = LearningStore::open(&path).unwrap();
+    let mut second = LearningStore::open(&path).unwrap();
+    assert_eq!(
+        first.record_verification(r1.clone()).unwrap(),
+        Recorded::New
+    );
+    assert_eq!(second.record_verification(r2).unwrap(), Recorded::New);
+    assert_eq!(
+        second.record_verification(r1).unwrap(),
+        Recorded::Duplicate,
+        "a signal recorded through one handle is known to the other"
+    );
+    first.opt_out("ledger").unwrap();
+    assert_eq!(
+        second.record_verification(r3).unwrap(),
+        Recorded::OptedOut,
+        "an opt-out through one handle holds for the other"
+    );
+
+    let reopened = LearningStore::open(&path).unwrap();
+    assert_eq!(reopened.verifications().len(), 2);
+    assert!(reopened.is_opted_out("ledger"));
+
+    // Between changes a handle answers from what it read last.
+    second.opt_in("ledger").unwrap();
+    assert!(first.is_opted_out("ledger"));
+    first.reload().unwrap();
+    assert!(!first.is_opted_out("ledger"));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn concurrent_handles_lose_no_signals() {
+    let path = scratch("concurrent");
+    let task = TaskKey::new("ledger", "repair");
+    std::thread::scope(|s| {
+        for n in 0..8 {
+            let (path, task) = (&path, &task);
+            s.spawn(move || {
+                let mut store = LearningStore::open(path).unwrap();
+                let key = SignalKey::new(task, &codex(), format!("r{n}"));
+                store
+                    .record_verification(Verification::new(
+                        format!("r{n}:tests"),
+                        key.clone(),
+                        Outcome::Passed,
+                        "tests",
+                    ))
+                    .unwrap();
+                store
+                    .record_rating(Rating::up(format!("r{n}:review"), key))
+                    .unwrap();
+            });
+        }
+    });
+    let store = LearningStore::open(&path).unwrap();
+    assert_eq!((store.verifications().len(), store.ratings().len()), (8, 8));
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -350,6 +420,29 @@ fn guidance_is_versioned_inspectable_and_reversible() {
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
+#[test]
+fn reverting_an_activation_made_after_a_disable_leaves_guidance_off() {
+    let mut store = LearningStore::in_memory();
+    let target = GuidanceTarget::model("codex", "gpt-5.3-codex");
+    let v1 = store
+        .propose_guidance(target.clone(), "Run the tests before you finish.", "r2")
+        .unwrap();
+    let v2 = store
+        .propose_guidance(target.clone(), "Run the full test suite.", "r5")
+        .unwrap();
+    store.activate_guidance(&target, v1).unwrap();
+    store.disable_guidance(&target).unwrap();
+    store.activate_guidance(&target, v2).unwrap();
+
+    // Before v2 the guidance was off, so undoing v2 switches it off again
+    // rather than bringing back the v1 that was withdrawn.
+    assert_eq!(store.revert_guidance(&target).unwrap(), Some(None));
+    assert!(store
+        .guidance_for("codex", "gpt-5.3-codex", "repair")
+        .is_none());
+    assert_eq!(store.revert_guidance(&target).unwrap(), None);
+}
+
 #[cfg(feature = "experimental-evals")]
 #[test]
 fn evaluation_results_become_verifications() {
@@ -412,4 +505,54 @@ fn a_judge_verdict_becomes_a_verification() {
         v.detail.as_deref(),
         Some("the transfer is still two writes")
     );
+}
+
+#[cfg(feature = "experimental-evals")]
+#[test]
+fn local_evaluations_of_different_runs_count_separately() {
+    use agent_framework_core::evaluation::{keyword_check, EvalItem, Evaluator, LocalEvaluator};
+    use agent_framework_core::prelude::Message;
+    use agent_framework_learning::bridges::evals;
+
+    // The local evaluator names every run after the evaluation and numbers
+    // items from 0, so evaluating two repairs the same way gives the same
+    // provider, evaluation, run and item ids for both.
+    let local = LocalEvaluator::new(vec![keyword_check(["transaction"], false)]);
+    let item = EvalItem::new(vec![
+        Message::user("Make the transfer atomic."),
+        Message::assistant("Both writes now share one transaction."),
+    ]);
+    let task = TaskKey::new("ledger", "repair");
+    let mut store = LearningStore::in_memory();
+    let mut recorded = Vec::new();
+    for (run, candidate) in [("r1", codex()), ("r2", codex()), ("r2", claude())] {
+        let results =
+            futures::executor::block_on(local.evaluate(std::slice::from_ref(&item), "repair"))
+                .unwrap();
+        let signals =
+            evals::verifications(&results, |_| Some(SignalKey::new(&task, &candidate, run)));
+        // Recording a run's results twice still counts them once.
+        for v in signals.iter().chain(&signals) {
+            recorded.push(store.record_verification(v.clone()).unwrap());
+        }
+    }
+    assert_eq!(
+        recorded,
+        [Recorded::New, Recorded::Duplicate].repeat(3),
+        "{:?}",
+        store.verifications()
+    );
+    assert_eq!(store.summary(&task, &codex(), View::Real).passed, 2);
+    assert_eq!(store.summary(&task, &claude(), View::Real).passed, 1);
+
+    // The key's fields are kept apart in the id, so moving a separator from
+    // one field to the next does not make two keys look the same.
+    let results = futures::executor::block_on(local.evaluate(&[item], "repair")).unwrap();
+    let id = |workspace: &str, task_class: &str| {
+        let key = SignalKey::new(&TaskKey::new(workspace, task_class), &codex(), "r1");
+        evals::verifications(&results, |_| Some(key.clone()))[0]
+            .signal_id
+            .clone()
+    };
+    assert_ne!(id("ledger:repair", "x"), id("ledger", "repair:x"));
 }

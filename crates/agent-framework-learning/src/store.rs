@@ -186,7 +186,7 @@ pub enum LearningError {
 
 const VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Document {
     version: u32,
     #[serde(default)]
@@ -201,9 +201,45 @@ struct Document {
     guidance: Vec<GuidanceEntry>,
 }
 
+impl Document {
+    fn empty() -> Self {
+        Self {
+            version: VERSION,
+            ..Self::default()
+        }
+    }
+
+    fn entry_mut(&mut self, target: &GuidanceTarget) -> Option<&mut GuidanceEntry> {
+        self.guidance.iter_mut().find(|e| e.target == *target)
+    }
+
+    fn entry_or_new(&mut self, target: &GuidanceTarget) -> &mut GuidanceEntry {
+        let index = match self.guidance.iter().position(|e| e.target == *target) {
+            Some(index) => index,
+            None => {
+                self.guidance.push(GuidanceEntry::new(target.clone()));
+                self.guidance.len() - 1
+            }
+        };
+        &mut self.guidance[index]
+    }
+}
+
 /// Verification results and ratings, kept apart, keyed by
 /// [`SignalKey`](crate::SignalKey), deduplicated by signal id and written
 /// through to a JSON file after every change.
+///
+/// Several handles, in one process or several, may share a store file.
+/// Each change takes an exclusive lock on a sibling `<file>.lock`, reads the
+/// store afresh, makes its checks (duplicate ids, opt-outs) against what it
+/// read, writes and then releases the lock. So no handle overwrites
+/// another's signals, opt-outs or guidance with an older copy. Between
+/// changes, scores and the other reads answer from the copy this handle
+/// read last; [`reload`](LearningStore::reload) brings it up to date. The
+/// lock is advisory: it keeps store handles from interleaving, not other
+/// programs that write the file. The lock file is left in place, since
+/// removing it while another handle waits on it would let two handles in
+/// at once.
 #[derive(Debug)]
 pub struct LearningStore {
     path: Option<PathBuf>,
@@ -216,10 +252,7 @@ impl LearningStore {
     pub fn in_memory() -> Self {
         Self {
             path: None,
-            doc: Document {
-                version: VERSION,
-                ..Document::default()
-            },
+            doc: Document::empty(),
             scoring: Scoring::default(),
         }
     }
@@ -227,22 +260,21 @@ impl LearningStore {
     /// The store at `path`, created on first write.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LearningError> {
         let path = path.as_ref().to_path_buf();
-        let doc: Document = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Document {
-                version: VERSION,
-                ..Document::default()
-            },
-            Err(e) => return Err(e.into()),
-        };
-        if doc.version > VERSION {
-            return Err(LearningError::UnsupportedVersion(doc.version));
-        }
+        let doc = read_document(&path)?;
         Ok(Self {
             path: Some(path),
             doc,
             scoring: Scoring::default(),
         })
+    }
+
+    /// Read the store again, to see what other handles have written since
+    /// this one last read it. A store kept in memory has nothing to read.
+    pub fn reload(&mut self) -> Result<(), LearningError> {
+        if let Some(path) = &self.path {
+            self.doc = read_document(path)?;
+        }
+        Ok(())
     }
 
     /// Use `scoring` to turn evidence into scores.
@@ -261,40 +293,39 @@ impl LearningStore {
         &mut self,
         verification: Verification,
     ) -> Result<Recorded, LearningError> {
-        if self.is_opted_out(&verification.key.workspace) {
-            return Ok(Recorded::OptedOut);
-        }
-        if self
-            .doc
-            .verifications
-            .iter()
-            .any(|v| v.signal_id == verification.signal_id)
-        {
-            return Ok(Recorded::Duplicate);
-        }
-        let before = self.doc.clone();
-        self.doc.verifications.push(verification);
-        self.save_or_restore(before)?;
-        Ok(Recorded::New)
+        self.commit(|doc| {
+            if doc.opted_out.contains(&verification.key.workspace) {
+                return Ok(Recorded::OptedOut);
+            }
+            if doc
+                .verifications
+                .iter()
+                .any(|v| v.signal_id == verification.signal_id)
+            {
+                return Ok(Recorded::Duplicate);
+            }
+            doc.verifications.push(verification);
+            Ok(Recorded::New)
+        })
     }
 
     /// Record a rating. Simulated ratings go to their own partition.
     pub fn record_rating(&mut self, rating: Rating) -> Result<Recorded, LearningError> {
-        if self.is_opted_out(&rating.key.workspace) {
-            return Ok(Recorded::OptedOut);
-        }
-        let before = self.doc.clone();
-        let partition = if rating.simulated {
-            &mut self.doc.simulated_ratings
-        } else {
-            &mut self.doc.ratings
-        };
-        if partition.iter().any(|r| r.signal_id == rating.signal_id) {
-            return Ok(Recorded::Duplicate);
-        }
-        partition.push(rating);
-        self.save_or_restore(before)?;
-        Ok(Recorded::New)
+        self.commit(|doc| {
+            if doc.opted_out.contains(&rating.key.workspace) {
+                return Ok(Recorded::OptedOut);
+            }
+            let partition = if rating.simulated {
+                &mut doc.simulated_ratings
+            } else {
+                &mut doc.ratings
+            };
+            if partition.iter().any(|r| r.signal_id == rating.signal_id) {
+                return Ok(Recorded::Duplicate);
+            }
+            partition.push(rating);
+            Ok(Recorded::New)
+        })
     }
 
     /// Every verification result kept.
@@ -354,20 +385,19 @@ impl LearningStore {
     /// Stop recording and scoring signals for `workspace`. What is already
     /// kept stays until [`reset`](Self::reset).
     pub fn opt_out(&mut self, workspace: impl Into<String>) -> Result<(), LearningError> {
-        let before = self.doc.clone();
-        if self.doc.opted_out.insert(workspace.into()) {
-            self.save_or_restore(before)?;
-        }
-        Ok(())
+        let workspace = workspace.into();
+        self.commit(|doc| {
+            doc.opted_out.insert(workspace);
+            Ok(())
+        })
     }
 
     /// Resume recording and scoring for `workspace`.
     pub fn opt_in(&mut self, workspace: &str) -> Result<(), LearningError> {
-        let before = self.doc.clone();
-        if self.doc.opted_out.remove(workspace) {
-            self.save_or_restore(before)?;
-        }
-        Ok(())
+        self.commit(|doc| {
+            doc.opted_out.remove(workspace);
+            Ok(())
+        })
     }
 
     /// Whether `workspace` has opted out.
@@ -377,29 +407,21 @@ impl LearningStore {
 
     /// Remove the real signals `scope` matches; returns how many went.
     pub fn reset(&mut self, scope: &ResetScope) -> Result<usize, LearningError> {
-        let before = self.doc.clone();
-        self.doc.verifications.retain(|v| !scope.matches(&v.key));
-        self.doc.ratings.retain(|r| !scope.matches(&r.key));
-        let removed = before.verifications.len() + before.ratings.len()
-            - self.doc.verifications.len()
-            - self.doc.ratings.len();
-        if removed > 0 {
-            self.save_or_restore(before)?;
-        }
-        Ok(removed)
+        self.commit(|doc| {
+            let before = doc.verifications.len() + doc.ratings.len();
+            doc.verifications.retain(|v| !scope.matches(&v.key));
+            doc.ratings.retain(|r| !scope.matches(&r.key));
+            Ok(before - doc.verifications.len() - doc.ratings.len())
+        })
     }
 
     /// Remove the simulated ratings `scope` matches; returns how many went.
     pub fn reset_simulated(&mut self, scope: &ResetScope) -> Result<usize, LearningError> {
-        let before = self.doc.clone();
-        self.doc
-            .simulated_ratings
-            .retain(|r| !scope.matches(&r.key));
-        let removed = before.simulated_ratings.len() - self.doc.simulated_ratings.len();
-        if removed > 0 {
-            self.save_or_restore(before)?;
-        }
-        Ok(removed)
+        self.commit(|doc| {
+            let before = doc.simulated_ratings.len();
+            doc.simulated_ratings.retain(|r| !scope.matches(&r.key));
+            Ok(before - doc.simulated_ratings.len())
+        })
     }
 
     /// Add a new, inactive version of `target`'s guidance; returns its
@@ -410,10 +432,8 @@ impl LearningStore {
         text: impl Into<String>,
         reason: impl Into<String>,
     ) -> Result<u32, LearningError> {
-        let before = self.doc.clone();
-        let version = self.entry_mut(&target).propose(text.into(), reason.into());
-        self.save_or_restore(before)?;
-        Ok(version)
+        let (text, reason) = (text.into(), reason.into());
+        self.commit(|doc| Ok(doc.entry_or_new(&target).propose(text, reason)))
     }
 
     /// Make `version` of `target`'s guidance the active one.
@@ -422,39 +442,37 @@ impl LearningStore {
         target: &GuidanceTarget,
         version: u32,
     ) -> Result<(), LearningError> {
-        let before = self.doc.clone();
-        if !self.entry_mut(target).activate(version) {
-            self.doc = before;
-            return Err(LearningError::NoSuchGuidance {
-                target: target.clone(),
-                version,
-            });
-        }
-        self.save_or_restore(before)
+        self.commit(|doc| {
+            if doc.entry_mut(target).is_some_and(|e| e.activate(version)) {
+                Ok(())
+            } else {
+                Err(LearningError::NoSuchGuidance {
+                    target: target.clone(),
+                    version,
+                })
+            }
+        })
     }
 
-    /// Withdraw the active version of `target`'s guidance and restore the
-    /// one active before it. Returns the version now active, or `None` when
-    /// nothing was active to revert.
+    /// Withdraw the active version of `target`'s guidance and restore what
+    /// was in force before that version was activated: the version active
+    /// then, or none if guidance was off. Returns the version now active,
+    /// or `None` when nothing was active to revert.
     pub fn revert_guidance(
         &mut self,
         target: &GuidanceTarget,
     ) -> Result<Option<Option<u32>>, LearningError> {
-        let before = self.doc.clone();
-        let reverted = self.entry_mut(target).revert();
-        if reverted.is_some() {
-            self.save_or_restore(before)?;
-        } else {
-            self.doc = before;
-        }
-        Ok(reverted)
+        self.commit(|doc| Ok(doc.entry_mut(target).and_then(GuidanceEntry::revert)))
     }
 
     /// Switch `target`'s guidance off, keeping its versions.
     pub fn disable_guidance(&mut self, target: &GuidanceTarget) -> Result<(), LearningError> {
-        let before = self.doc.clone();
-        self.entry_mut(target).disable();
-        self.save_or_restore(before)
+        self.commit(|doc| {
+            if let Some(entry) = doc.entry_mut(target) {
+                entry.disable();
+            }
+            Ok(())
+        })
     }
 
     /// Every target's guidance, for inspection.
@@ -483,31 +501,34 @@ impl LearningStore {
         })
     }
 
-    fn entry_mut(&mut self, target: &GuidanceTarget) -> &mut GuidanceEntry {
-        let index = match self.doc.guidance.iter().position(|e| e.target == *target) {
-            Some(index) => index,
-            None => {
-                self.doc.guidance.push(GuidanceEntry::new(target.clone()));
-                self.doc.guidance.len() - 1
-            }
-        };
-        &mut self.doc.guidance[index]
-    }
-
-    /// Write the document; if that fails, put back `before`, so a change
-    /// that cannot be saved (a full disk, say) is not kept in memory either
-    /// and can simply be recorded again.
-    fn save_or_restore(&mut self, before: Document) -> Result<(), LearningError> {
+    /// Apply `change` to a copy of the store, write the copy, and only then
+    /// adopt it, so a change that cannot be saved (a full disk, say) is not
+    /// kept in memory either and can simply be made again.
+    ///
+    /// On disk this happens under the store's lock, and starts from the
+    /// store as it is on disk rather than this handle's copy, so `change`
+    /// sees, and its checks take account of, what other handles have
+    /// written. A change that alters nothing is not written.
+    fn commit<T>(
+        &mut self,
+        change: impl FnOnce(&mut Document) -> Result<T, LearningError>,
+    ) -> Result<T, LearningError> {
         let Some(path) = &self.path else {
-            return Ok(());
+            let mut next = self.doc.clone();
+            let value = change(&mut next)?;
+            self.doc = next;
+            return Ok(value);
         };
-        let written = serde_json::to_vec_pretty(&self.doc)
-            .map_err(LearningError::from)
-            .and_then(|bytes| write_atomically(path, &bytes).map_err(LearningError::from));
-        if written.is_err() {
-            self.doc = before;
+        let mut lock = lock_file(path)?;
+        let _held = lock.write()?;
+        self.doc = read_document(path)?;
+        let mut next = self.doc.clone();
+        let value = change(&mut next)?;
+        if next != self.doc {
+            write_atomically(path, &serde_json::to_vec_pretty(&next)?)?;
+            self.doc = next;
         }
-        written
+        Ok(value)
     }
 }
 
@@ -523,6 +544,35 @@ impl ScoreSource for Scores<'_> {
     fn score(&self, task: &TaskKey, candidate: &CandidateId) -> Option<Score> {
         self.store.score(task, candidate, self.view)
     }
+}
+
+/// The store at `path`, or an empty one if there is none yet.
+fn read_document(path: &Path) -> Result<Document, LearningError> {
+    let doc: Document = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Document::empty(),
+        Err(e) => return Err(e.into()),
+    };
+    if doc.version > VERSION {
+        return Err(LearningError::UnsupportedVersion(doc.version));
+    }
+    Ok(doc)
+}
+
+/// The lock that changes to the store at `path` are made under: a sibling
+/// file, since the store itself is replaced on every write.
+fn lock_file(path: &Path) -> io::Result<fd_lock::RwLock<fs::File>> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock)?;
+    Ok(fd_lock::RwLock::new(file))
 }
 
 fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {

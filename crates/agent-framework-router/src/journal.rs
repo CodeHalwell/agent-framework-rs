@@ -128,71 +128,22 @@ pub enum JournalError {
     },
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Document {
     version: u32,
     runs: BTreeMap<String, Vec<Attempt>>,
 }
 
-/// Attempts and applied edits per run, so recovery never repeats work that
-/// already happened.
-///
-/// A coding run that edits a workspace is not safe to replay blindly: if the
-/// process dies after an edit landed but before the run was marked done, a
-/// naive retry applies the edit twice. The journal records each attempt and
-/// each edit it applies, keyed by run, and is written through to disk after
-/// every change. On restart, [`RunJournal::recover`] says what is known:
-///
-/// * [`Recovery::Settled`]: an attempt succeeded. Use its result; do not
-///   route or run again.
-/// * [`Recovery::Interrupted`]: an attempt started and never finished. Its
-///   recorded edits may be in the workspace. [`abandon`](RunJournal::abandon)
-///   it before starting another, which then reroutes away from the same
-///   candidate if the host wishes.
-/// * [`Recovery::Failed`] / [`Recovery::Fresh`]: nothing settled; route as
-///   usual.
-///
-/// Before applying an edit, claim it with [`RunJournal::claim_edit`]: an
-/// edit the run already applied, under any attempt, is refused.
-#[derive(Debug)]
-pub struct RunJournal {
-    path: Option<PathBuf>,
-    doc: Document,
-}
-
-impl RunJournal {
-    /// A journal kept only in memory (tests, or hosts with their own
-    /// persistence).
-    pub fn in_memory() -> Self {
+impl Document {
+    fn empty() -> Self {
         Self {
-            path: None,
-            doc: Document {
-                version: 1,
-                ..Document::default()
-            },
+            version: 1,
+            ..Self::default()
         }
     }
 
-    /// The journal at `path`, created on first write.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, JournalError> {
-        let path = path.as_ref().to_path_buf();
-        let doc = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Document {
-                version: 1,
-                ..Document::default()
-            },
-            Err(e) => return Err(e.into()),
-        };
-        Ok(Self {
-            path: Some(path),
-            doc,
-        })
-    }
-
-    /// What is known about `run_id`.
-    pub fn recover(&self, run_id: &str) -> Recovery {
-        let Some(attempts) = self.doc.runs.get(run_id).filter(|a| !a.is_empty()) else {
+    fn recover(&self, run_id: &str) -> Recovery {
+        let Some(attempts) = self.runs.get(run_id).filter(|a| !a.is_empty()) else {
             return Recovery::Fresh;
         };
         if let Some(done) = attempts.iter().find(|a| {
@@ -215,6 +166,79 @@ impl RunJournal {
         Recovery::Failed {
             attempts: attempts.clone(),
         }
+    }
+}
+
+/// Attempts and applied edits per run, so recovery never repeats work that
+/// already happened.
+///
+/// A coding run that edits a workspace is not safe to replay blindly: if the
+/// process dies after an edit landed but before the run was marked done, a
+/// naive retry applies the edit twice. The journal records each attempt and
+/// each edit it applies, keyed by run, and is written through to disk after
+/// every change. On restart, [`RunJournal::recover`] says what is known:
+///
+/// * [`Recovery::Settled`]: an attempt succeeded. Use its result; do not
+///   route or run again.
+/// * [`Recovery::Interrupted`]: an attempt started and never finished. Its
+///   recorded edits may be in the workspace. [`abandon`](RunJournal::abandon)
+///   it before starting another, which then reroutes away from the same
+///   candidate if the host wishes.
+/// * [`Recovery::Failed`] / [`Recovery::Fresh`]: nothing settled; route as
+///   usual.
+///
+/// Before applying an edit, claim it with [`RunJournal::claim_edit`]: an
+/// edit the run already applied, under any attempt, is refused.
+///
+/// Several handles, in one process or several, may share a journal file.
+/// Each change takes an exclusive lock on a sibling `<file>.lock`, reads the
+/// journal afresh, makes its checks against what it read, writes and then
+/// releases the lock. So a claim is refused if any handle has made it, and
+/// no handle overwrites another's attempts with an older copy. Between
+/// changes, [`recover`](RunJournal::recover) and the other reads answer
+/// from the copy this handle read last; [`reload`](RunJournal::reload)
+/// brings it up to date. The lock is advisory: it keeps journal handles
+/// from interleaving, not other programs that write the file. The lock file
+/// is left in place, since removing it while another handle waits on it
+/// would let two handles in at once.
+#[derive(Debug)]
+pub struct RunJournal {
+    path: Option<PathBuf>,
+    doc: Document,
+}
+
+impl RunJournal {
+    /// A journal kept only in memory (tests, or hosts with their own
+    /// persistence).
+    pub fn in_memory() -> Self {
+        Self {
+            path: None,
+            doc: Document::empty(),
+        }
+    }
+
+    /// The journal at `path`, created on first write.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, JournalError> {
+        let path = path.as_ref().to_path_buf();
+        let doc = read_document(&path)?;
+        Ok(Self {
+            path: Some(path),
+            doc,
+        })
+    }
+
+    /// Read the journal again, to see what other handles have written since
+    /// this one last read it. A journal kept in memory has nothing to read.
+    pub fn reload(&mut self) -> Result<(), JournalError> {
+        if let Some(path) = &self.path {
+            self.doc = read_document(path)?;
+        }
+        Ok(())
+    }
+
+    /// What is known about `run_id`.
+    pub fn recover(&self, run_id: &str) -> Recovery {
+        self.doc.recover(run_id)
     }
 
     /// The candidates this run has tried, with how each attempt ended, for
@@ -257,24 +281,24 @@ impl RunJournal {
     /// Start an attempt on the candidate `selection` chose. Refused when the
     /// run already succeeded or has an attempt still open.
     pub fn begin(&mut self, selection: &Selection) -> Result<u32, JournalError> {
-        let run_id = selection.run_id.clone();
-        match self.recover(&run_id) {
-            Recovery::Settled { attempt } => {
-                return Err(JournalError::AlreadySettled {
-                    run_id,
-                    attempt: attempt.number,
-                })
-            }
-            Recovery::Interrupted { attempt } => {
-                return Err(JournalError::AttemptOpen {
-                    run_id,
-                    attempt: attempt.number,
-                })
-            }
-            Recovery::Fresh | Recovery::Failed { .. } => {}
-        }
+        let run_id = &selection.run_id;
         self.commit(|doc| {
-            let attempts = doc.runs.entry(run_id).or_default();
+            match doc.recover(run_id) {
+                Recovery::Settled { attempt } => {
+                    return Err(JournalError::AlreadySettled {
+                        run_id: run_id.clone(),
+                        attempt: attempt.number,
+                    })
+                }
+                Recovery::Interrupted { attempt } => {
+                    return Err(JournalError::AttemptOpen {
+                        run_id: run_id.clone(),
+                        attempt: attempt.number,
+                    })
+                }
+                Recovery::Fresh | Recovery::Failed { .. } => {}
+            }
+            let attempts = doc.runs.entry(run_id.clone()).or_default();
             let number = attempts.len() as u32 + 1;
             attempts.push(Attempt {
                 number,
@@ -301,23 +325,19 @@ impl RunJournal {
             run_id: run_id.into(),
             attempt,
         };
-        let attempts = self.doc.runs.get(run_id).ok_or_else(not_open)?;
-        if let Some(previous) = attempts
-            .iter()
-            .find(|a| a.edits.iter().any(|e| e == digest))
-        {
-            return Ok(EditClaim::AlreadyApplied {
-                attempt: previous.number,
-            });
-        }
         self.commit(|doc| {
-            let open = doc
-                .runs
-                .get_mut(run_id)
-                .and_then(|a| {
-                    a.iter_mut()
-                        .find(|a| a.number == attempt && a.state == AttemptState::Started)
-                })
+            let attempts = doc.runs.get_mut(run_id).ok_or_else(not_open)?;
+            if let Some(previous) = attempts
+                .iter()
+                .find(|a| a.edits.iter().any(|e| e == digest))
+            {
+                return Ok(EditClaim::AlreadyApplied {
+                    attempt: previous.number,
+                });
+            }
+            let open = attempts
+                .iter_mut()
+                .find(|a| a.number == attempt && a.state == AttemptState::Started)
                 .ok_or_else(not_open)?;
             open.edits.push(digest.to_string());
             Ok(EditClaim::Claimed)
@@ -353,9 +373,6 @@ impl RunJournal {
 
     /// Forget a run.
     pub fn remove(&mut self, run_id: &str) -> Result<(), JournalError> {
-        if !self.doc.runs.contains_key(run_id) {
-            return Ok(());
-        }
         self.commit(|doc| {
             doc.runs.remove(run_id);
             Ok(())
@@ -388,18 +405,57 @@ impl RunJournal {
     /// Apply `change` to a copy of the journal, write the copy, and only
     /// then adopt it, so a change that cannot be saved (a full disk, say)
     /// is not kept in memory either: memory never runs ahead of the disk.
+    ///
+    /// On disk this happens under the journal's lock, and starts from the
+    /// journal as it is on disk rather than this handle's copy, so `change`
+    /// sees, and its checks take account of, what other handles have
+    /// written. A change that alters nothing is not written.
     fn commit<T>(
         &mut self,
         change: impl FnOnce(&mut Document) -> Result<T, JournalError>,
     ) -> Result<T, JournalError> {
+        let Some(path) = &self.path else {
+            let mut next = self.doc.clone();
+            let value = change(&mut next)?;
+            self.doc = next;
+            return Ok(value);
+        };
+        let mut lock = lock_file(path)?;
+        let _held = lock.write()?;
+        self.doc = read_document(path)?;
         let mut next = self.doc.clone();
         let value = change(&mut next)?;
-        if let Some(path) = &self.path {
+        if next != self.doc {
             write_atomically(path, &serde_json::to_vec_pretty(&next)?)?;
+            self.doc = next;
         }
-        self.doc = next;
         Ok(value)
     }
+}
+
+/// The journal at `path`, or an empty one if there is none yet.
+fn read_document(path: &Path) -> Result<Document, JournalError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Document::empty()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The lock that changes to the journal at `path` are made under: a
+/// sibling file, since the journal itself is replaced on every write.
+fn lock_file(path: &Path) -> io::Result<fd_lock::RwLock<fs::File>> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock)?;
+    Ok(fd_lock::RwLock::new(file))
 }
 
 /// A stable digest of an edit (a patch, or a path and its new content), to

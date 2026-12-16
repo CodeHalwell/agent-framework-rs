@@ -92,7 +92,9 @@ pub struct GuidanceEntry {
     /// The changes to `active`, oldest first.
     pub changes: Vec<GuidanceChange>,
     /// The versions that were active before the current one, most recent
-    /// last, for [`revert`](crate::LearningStore::revert_guidance).
+    /// last, for [`revert`](crate::LearningStore::revert_guidance). Empty
+    /// whenever guidance is off, so reverting an activation made from off
+    /// goes back to off.
     #[serde(default)]
     pub(crate) previous: Vec<u32>,
 }
@@ -154,8 +156,10 @@ impl GuidanceEntry {
     }
 
     pub(crate) fn disable(&mut self) {
-        if let Some(current) = self.active.take() {
-            self.previous.push(current);
+        if self.active.take().is_some() {
+            // What was active before is withdrawn too: no later revert
+            // should bring it back.
+            self.previous.clear();
             self.changes.push(GuidanceChange::Disabled { at: now() });
         }
     }

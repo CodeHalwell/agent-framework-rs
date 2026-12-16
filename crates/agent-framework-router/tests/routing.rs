@@ -316,6 +316,7 @@ fn a_change_that_cannot_be_saved_is_not_kept() {
 
     // The journal's directory becomes a file, so every save fails, much
     // as a full disk would.
+    let saved = std::fs::read(&path).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::write(&dir, b"").unwrap();
     assert!(matches!(
@@ -340,8 +341,11 @@ fn a_change_that_cannot_be_saved_is_not_kept() {
         Recovery::Interrupted { .. }
     ));
 
-    // Once it can write again, the same claim goes through, once.
+    // Once the disk is back, with the journal as it was, the same claim
+    // goes through, once.
     std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(&path, saved).unwrap();
     assert_eq!(
         journal.claim_edit("r1", attempt, &patch).unwrap(),
         EditClaim::Claimed
@@ -356,4 +360,92 @@ fn a_change_that_cannot_be_saved_is_not_kept() {
         std::iter::once(patch).collect()
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn handles_on_one_journal_check_against_the_file() {
+    let dir = std::env::temp_dir().join(format!("af-router-{}", uuid_like()));
+    let path = dir.join("runs.json");
+    let router = Router::new(fleet(), Policy::subscription_only());
+    let patch = edit_digest(b"--- a/ledger.rs\n+++ b/ledger.rs\n@@ audit @@");
+    let selection = router.route(&task("r1"), &NoScores).unwrap();
+
+    // Both handles read the journal before either wrote to it.
+    let mut first = RunJournal::open(&path).unwrap();
+    let mut second = RunJournal::open(&path).unwrap();
+    let attempt = first.begin(&selection).unwrap();
+    assert!(matches!(
+        second.begin(&selection),
+        Err(JournalError::AttemptOpen { attempt: 1, .. })
+    ));
+    assert_eq!(
+        first.claim_edit("r1", attempt, &patch).unwrap(),
+        EditClaim::Claimed
+    );
+    assert_eq!(
+        second.claim_edit("r1", attempt, &patch).unwrap(),
+        EditClaim::AlreadyApplied { attempt }
+    );
+
+    // Neither handle's change erases the other's.
+    let other = second
+        .begin(&router.route(&task("r2"), &NoScores).unwrap())
+        .unwrap();
+    first
+        .finish("r1", attempt, AttemptOutcome::Succeeded)
+        .unwrap();
+    let reopened = RunJournal::open(&path).unwrap();
+    assert!(matches!(reopened.recover("r1"), Recovery::Settled { .. }));
+    assert!(
+        matches!(reopened.recover("r2"), Recovery::Interrupted { attempt } if attempt.number == other)
+    );
+
+    // Between changes a handle answers from what it read last.
+    assert!(matches!(second.recover("r1"), Recovery::Interrupted { .. }));
+    second.reload().unwrap();
+    assert!(matches!(second.recover("r1"), Recovery::Settled { .. }));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn concurrent_handles_claim_an_edit_once() {
+    let dir = std::env::temp_dir().join(format!("af-router-{}", uuid_like()));
+    let path = dir.join("runs.json");
+    let router = Router::new(fleet(), Policy::subscription_only());
+    let attempt = RunJournal::open(&path)
+        .unwrap()
+        .begin(&router.route(&task("r1"), &NoScores).unwrap())
+        .unwrap();
+    let shared = edit_digest(b"--- a/ledger.rs\n+++ b/ledger.rs\n@@ shared @@");
+
+    let claims: Vec<(EditClaim, EditClaim)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..8)
+            .map(|n| {
+                let (path, shared) = (&path, &shared);
+                s.spawn(move || {
+                    let mut journal = RunJournal::open(path).unwrap();
+                    let own = edit_digest(format!("own edit {n}").as_bytes());
+                    (
+                        journal.claim_edit("r1", attempt, &own).unwrap(),
+                        journal.claim_edit("r1", attempt, shared).unwrap(),
+                    )
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).collect()
+    });
+    assert!(claims.iter().all(|(own, _)| *own == EditClaim::Claimed));
+    assert_eq!(
+        claims
+            .iter()
+            .filter(|(_, shared)| *shared == EditClaim::Claimed)
+            .count(),
+        1,
+        "{claims:?}"
+    );
+    assert_eq!(
+        RunJournal::open(&path).unwrap().applied_edits("r1").len(),
+        9
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
